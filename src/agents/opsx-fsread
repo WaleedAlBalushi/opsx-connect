@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# OpsX server file reader (ADR-0015). Install as /usr/local/bin/opsx-fsread, owned by root, mode 0755, with its helper
+# /usr/local/lib/opsx/fsread.py (root, 0644) and settings /etc/opsx/fsread.conf (root, 0644). Read-only. It is the ONLY
+# thing OpsX's file channel can run on this server, and it accepts exactly one of:
+#   info|list|read|find|stat <base64url JSON>  |  uname -s
+# The helper always reads as the unprivileged user opsx-fsread (never root): through SSM (root) it drops to that user;
+# through SSH it is that user (forced command, no sudo). What it can read is what the OS lets opsx-fsread read, inside
+# the scope in fsread.conf (ROOTS, DENY; /proc /sys /dev /run are always excluded). Exit: 0 answered, 2 refused,
+# 3 not set up, 4 failed.
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+CONF="${OPSX_FSREAD_CONF:-/etc/opsx/fsread.conf}"
+HELPER="${OPSX_FSREAD_HELPER:-/usr/local/lib/opsx/fsread.py}"
+TIMEOUT="${OPSX_FSREAD_TIMEOUT:-100}"
+READER=opsx-fsread
+
+refuse() { echo "refused: $1" >&2; exit 2; }
+
+if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then REQ="$SSH_ORIGINAL_COMMAND"; else REQ="$*"; fi
+REQ="${REQ//\'/}"
+case "$REQ" in *[!A-Za-z0-9_\ -]*) refuse "only plain words are accepted" ;; esac
+read -r VERB ARG EXTRA <<<"$REQ"
+[ -z "${EXTRA:-}" ] || refuse "too many words"
+case "${VERB:-}" in
+  info|list|read|find|stat) ;;
+  uname) [ "${ARG:-}" = "-s" ] || refuse "only uname -s"; uname -s; exit 0 ;;
+  *) refuse "unknown request" ;;
+esac
+ARG="${ARG:-e30}"
+[ "${#ARG}" -le 6000 ] || refuse "argument too long"
+case "$ARG" in *[!A-Za-z0-9_-]*) refuse "the argument must be base64url" ;; esac
+
+ROOTS="/" DENY="" HIDDEN="yes"
+[ -r "$CONF" ] || { echo "not set up: $CONF is missing" >&2; exit 3; }
+[ -r "$HELPER" ] || { echo "not set up: $HELPER is missing" >&2; exit 3; }
+while IFS='=' read -r k v; do
+  case "$k" in ''|\#*) continue ;; esac
+  case "$v" in *[!A-Za-z0-9_./@:+-]*) refuse "unsafe value for $k in $CONF" ;; esac
+  case "$k" in
+    ROOTS) ROOTS="$v" ;; DENY) DENY="$v" ;; HIDDEN) HIDDEN="$v" ;;
+    *) refuse "unknown key $k in $CONF" ;;
+  esac
+done < "$CONF"
+
+PY=""
+for p in /usr/bin/python3 /usr/libexec/platform-python /usr/local/bin/python3; do [ -x "$p" ] && { PY="$p"; break; }; done
+[ -n "$PY" ] || { echo "not set up: python3 not found" >&2; exit 3; }
+ENVV=(PATH=/usr/bin:/bin LANG=C.UTF-8 "OPSX_FS_ROOTS=$ROOTS" "OPSX_FS_DENY=$DENY" "OPSX_FS_HIDDEN=$HIDDEN")
+
+if [ "$(id -u)" = 0 ]; then
+  id "$READER" >/dev/null 2>&1 || { echo "not set up: the user $READER doesn't exist" >&2; exit 3; }
+  # The helper drops to $READER (groups, gid, uid) as its very first step and checks it can't regain root
+  # (no dependency on runuser/setpriv, which minimal images lack). Python runs isolated (-I): no env or user site code.
+  exec timeout "$TIMEOUT" env -i "${ENVV[@]}" HOME=/ "OPSX_FS_RUN_AS=$READER" "$PY" -I "$HELPER" "$VERB" "$ARG"
+elif [ "$(id -un)" = "$READER" ]; then
+  exec timeout "$TIMEOUT" env -i "${ENVV[@]}" HOME=/ "$PY" -I "$HELPER" "$VERB" "$ARG"
+else
+  refuse "runs only as root (SSM, then drops to $READER) or as $READER (SSH)"
+fi

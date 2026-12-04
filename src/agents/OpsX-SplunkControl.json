@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "2.2",
+  "description": "OpsX: Splunk service control (ADR-0011). Runs /usr/local/bin/opsx-splunkctl with one of status, start, stop, restart, logs <n>, uname -s. Nothing else.",
+  "parameters": {
+    "commandLine": {
+      "type": "String",
+      "description": "One request word, single-quoted by OpsX.",
+      "allowedPattern": "^'(status|start|stop|restart)'$|^'logs' '[0-9]{1,3}'$|^'uname' '-s'$"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "opsxSplunkControl",
+      "inputs": {
+        "timeoutSeconds": "420",
+        "runCommand": ["/usr/local/bin/opsx-splunkctl {{ commandLine }}"]
+      }
+    }
+  ]
+}

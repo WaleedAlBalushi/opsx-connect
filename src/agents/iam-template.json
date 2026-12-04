@@ -1,0 +1,420 @@
+{
+ "AWSTemplateFormatVersion": "2010-09-09",
+ "Description": "OpsX connection @@TAG@@: roles OpsX may assume. Delete this stack to disconnect.",
+ "Parameters": {
+  "Principal": {
+   "Type": "String",
+   "Description": "The IAM role OpsX runs as"
+  },
+  "Cost": {
+   "Type": "String",
+   "Default": "no",
+   "AllowedValues": [
+    "yes",
+    "no"
+   ]
+  },
+  "Control": {
+   "Type": "String",
+   "Default": "no",
+   "AllowedValues": [
+    "yes",
+    "no"
+   ]
+  },
+  "Change": {
+   "Type": "String",
+   "Default": "no",
+   "AllowedValues": [
+    "yes",
+    "no"
+   ]
+  }
+ },
+ "Conditions": {
+  "Control": {
+   "Fn::Equals": [
+    {
+     "Ref": "Control"
+    },
+    "yes"
+   ]
+  },
+  "Cost": {
+   "Fn::Equals": [
+    {
+     "Ref": "Cost"
+    },
+    "yes"
+   ]
+  },
+  "Change": {
+   "Fn::Equals": [
+    {
+     "Ref": "Change"
+    },
+    "yes"
+   ]
+  }
+ },
+ "Resources": {
+  "ReadRole": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "RoleName": "OpsX-Read-@@TAG@@",
+    "Description": "OpsX: read-only (inventory, security)",
+    "AssumeRolePolicyDocument": {
+     "Version": "2012-10-17",
+     "Statement": [
+      {
+       "Effect": "Allow",
+       "Principal": {
+        "AWS": {
+         "Ref": "Principal"
+        }
+       },
+       "Action": "sts:AssumeRole",
+       "Condition": {
+        "StringEquals": {
+         "sts:ExternalId": "@@EXTERNAL_ID@@"
+        }
+       }
+      }
+     ]
+    },
+    "Tags": [
+     {
+      "Key": "opsx:instance",
+      "Value": "@@TAG@@"
+     }
+    ],
+    "Policies": [
+     {
+      "PolicyName": "OpsXReadOnly",
+      "PolicyDocument": {
+       "Version": "2012-10-17",
+       "Statement": [
+        {
+         "Sid": "OpsXReadOnlyRegional",
+         "Effect": "Allow",
+         "Action": [
+          "access-analyzer:ListAnalyzers",
+          "access-analyzer:ListFindings",
+          "apigateway:GET",
+          "autoscaling:DescribeAutoScalingGroups",
+          "backup:ListBackupPlans",
+          "backup:ListBackupVaults",
+          "cloudtrail:DescribeTrails",
+          "cloudtrail:GetTrailStatus",
+          "cloudtrail:LookupEvents",
+          "cloudwatch:DescribeAlarms",
+          "cloudwatch:GetMetricData",
+          "cloudwatch:ListMetrics",
+          "config:DescribeComplianceByConfigRule",
+          "config:DescribeConfigurationRecorders",
+          "config:DescribeConfigurationRecorderStatus",
+          "config:GetResourceConfigHistory",
+          "dynamodb:DescribeTable",
+          "dynamodb:ListTables",
+          "ec2:DescribeAddresses",
+          "ec2:DescribeCustomerGateways",
+          "ec2:DescribeEgressOnlyInternetGateways",
+          "ec2:DescribeImages",
+          "ec2:DescribeInstances",
+          "ec2:DescribeInstanceStatus",
+          "ec2:DescribeInternetGateways",
+          "ec2:DescribeNatGateways",
+          "ec2:DescribeNetworkAcls",
+          "ec2:DescribeNetworkInterfaces",
+          "ec2:DescribeRouteTables",
+          "ec2:DescribeSecurityGroups",
+          "ec2:DescribeSnapshots",
+          "ec2:DescribeSubnets",
+          "ec2:DescribeTransitGatewayAttachments",
+          "ec2:DescribeTransitGateways",
+          "ec2:DescribeVolumes",
+          "ec2:DescribeVpcEndpoints",
+          "ec2:DescribeVpcPeeringConnections",
+          "ec2:DescribeVpcs",
+          "ec2:DescribeVpnConnections",
+          "ec2:DescribeVpnGateways",
+          "ecs:DescribeClusters",
+          "ecs:DescribeServices",
+          "ecs:ListClusters",
+          "ecs:ListServices",
+          "eks:DescribeCluster",
+          "eks:ListClusters",
+          "elasticfilesystem:DescribeFileSystems",
+          "elasticfilesystem:DescribeMountTargets",
+          "elasticloadbalancing:DescribeListeners",
+          "elasticloadbalancing:DescribeLoadBalancers",
+          "elasticloadbalancing:DescribeTags",
+          "elasticloadbalancing:DescribeTargetGroups",
+          "elasticloadbalancing:DescribeTargetHealth",
+          "guardduty:GetFindings",
+          "guardduty:ListDetectors",
+          "guardduty:ListFindings",
+          "inspector2:ListFindings",
+          "kms:DescribeKey",
+          "kms:GetKeyRotationStatus",
+          "kms:ListKeys",
+          "lambda:ListFunctions",
+          "rds:DescribeDBClusters",
+          "rds:DescribeDBInstances",
+          "securityhub:GetFindings",
+          "wafv2:ListWebACLs"
+         ],
+         "Resource": "*"
+        },
+        {
+         "Sid": "OpsXReadOnlyGlobal",
+         "Effect": "Allow",
+         "Action": [
+          "cloudfront:ListDistributions",
+          "ec2:DescribeRegions",
+          "health:DescribeEvents",
+          "iam:GetAccessKeyLastUsed",
+          "iam:GetAccountAuthorizationDetails",
+          "iam:GetAccountPasswordPolicy",
+          "iam:GetAccountSummary",
+          "iam:GetLoginProfile",
+          "iam:ListAccessKeys",
+          "iam:ListMFADevices",
+          "iam:ListUsers",
+          "organizations:DescribeOrganization",
+          "organizations:ListAccounts",
+          "resource-explorer-2:ListIndexes",
+          "resource-explorer-2:ListResources",
+          "route53:ListHostedZones",
+          "s3:GetBucketPolicyStatus",
+          "s3:GetBucketPublicAccessBlock",
+          "s3:GetEncryptionConfiguration",
+          "s3:ListAllMyBuckets"
+         ],
+         "Resource": "*"
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "CostRole": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "RoleName": "OpsX-Cost-@@TAG@@",
+    "Description": "OpsX: read-only (cost)",
+    "AssumeRolePolicyDocument": {
+     "Version": "2012-10-17",
+     "Statement": [
+      {
+       "Effect": "Allow",
+       "Principal": {
+        "AWS": {
+         "Ref": "Principal"
+        }
+       },
+       "Action": "sts:AssumeRole",
+       "Condition": {
+        "StringEquals": {
+         "sts:ExternalId": "@@EXTERNAL_ID@@"
+        }
+       }
+      }
+     ]
+    },
+    "Tags": [
+     {
+      "Key": "opsx:instance",
+      "Value": "@@TAG@@"
+     }
+    ],
+    "Policies": [
+     {
+      "PolicyName": "OpsXBillingReadOnly",
+      "PolicyDocument": {
+       "Version": "2012-10-17",
+       "Statement": [
+        {
+         "Sid": "OpsXBillingReadOnly",
+         "Effect": "Allow",
+         "Action": [
+          "ce:GetCostAndUsage",
+          "ce:GetCostForecast",
+          "ce:GetAnomalies",
+          "budgets:ViewBudget",
+          "freetier:GetFreeTierUsage",
+          "cost-optimization-hub:ListRecommendations"
+         ],
+         "Resource": "*"
+        }
+       ]
+      }
+     }
+    ]
+   },
+   "Condition": "Cost"
+  },
+  "ServersRole": {
+   "Type": "AWS::IAM::Role",
+   "Properties": {
+    "RoleName": "OpsX-Servers-@@TAG@@",
+    "Description": "OpsX: starts OpsX's own SSM documents on instances tagged opsx-enroll=allowed",
+    "AssumeRolePolicyDocument": {
+     "Version": "2012-10-17",
+     "Statement": [
+      {
+       "Effect": "Allow",
+       "Principal": {
+        "AWS": {
+         "Ref": "Principal"
+        }
+       },
+       "Action": "sts:AssumeRole",
+       "Condition": {
+        "StringEquals": {
+         "sts:ExternalId": "@@EXTERNAL_ID@@"
+        }
+       }
+      }
+     ]
+    },
+    "Tags": [
+     {
+      "Key": "opsx:instance",
+      "Value": "@@TAG@@"
+     }
+    ],
+    "Policies": [
+     {
+      "PolicyName": "OpsXServers",
+      "PolicyDocument": {
+       "Version": "2012-10-17",
+       "Statement": [
+        {
+         "Sid": "OnlyOpsXDocuments",
+         "Effect": "Allow",
+         "Action": [
+          "ssm:SendCommand",
+          "ssm:GetDocument"
+         ],
+         "Resource": [
+          {
+           "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-RecoveryExport"
+          },
+          {
+           "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-Install-Recovery"
+          },
+          {
+           "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-FileRead"
+          },
+          {
+           "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-Install-Files"
+          },
+          {
+           "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-SplunkConfig"
+          },
+          {
+           "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-Install-Splunk"
+          }
+         ]
+        },
+        {
+         "Sid": "OnlyAllowedInstances",
+         "Effect": "Allow",
+         "Action": "ssm:SendCommand",
+         "Resource": {
+          "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:instance/*"
+         },
+         "Condition": {
+          "StringEquals": {
+           "ssm:resourceTag/opsx-enroll": "allowed"
+          }
+         }
+        },
+        {
+         "Sid": "ReadResultsAndAgents",
+         "Effect": "Allow",
+         "Action": [
+          "ssm:GetCommandInvocation",
+          "ssm:DescribeInstanceInformation"
+         ],
+         "Resource": "*"
+        },
+        {
+         "Sid": "ReadTheScriptsProgress",
+         "Effect": "Allow",
+         "Action": "ssm:GetParameter",
+         "Resource": {
+          "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:parameter/opsx/connect/@@TAG@@"
+         }
+        }
+       ]
+      }
+     },
+     {
+      "Fn::If": [
+       "Control",
+       {
+        "PolicyName": "OpsXSplunkControl",
+        "PolicyDocument": {
+         "Version": "2012-10-17",
+         "Statement": [
+          {
+           "Sid": "OnlyOpsXControlDocument",
+           "Effect": "Allow",
+           "Action": [
+            "ssm:SendCommand",
+            "ssm:GetDocument"
+           ],
+           "Resource": [
+            {
+             "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-SplunkControl"
+            }
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "Ref": "AWS::NoValue"
+       }
+      ]
+     },
+     {
+      "Fn::If": [
+       "Change",
+       {
+        "PolicyName": "OpsXSplunkChange",
+        "PolicyDocument": {
+         "Version": "2012-10-17",
+         "Statement": [
+          {
+           "Sid": "OnlyOpsXChangeDocuments",
+           "Effect": "Allow",
+           "Action": [
+            "ssm:SendCommand",
+            "ssm:GetDocument"
+           ],
+           "Resource": [
+            {
+             "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-SplunkConfigApply"
+            },
+            {
+             "Fn::Sub": "arn:aws:ssm:*:${AWS::AccountId}:document/OpsX-Install-SplunkChange"
+            }
+           ]
+          }
+         ]
+        }
+       },
+       {
+        "Ref": "AWS::NoValue"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ }
+}

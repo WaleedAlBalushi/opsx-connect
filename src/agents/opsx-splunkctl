@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# OpsX Splunk control wrapper (ADR-0011). Install as /usr/local/bin/opsx-splunkctl, owned by root, mode 0755.
+# It is the ONLY thing OpsX's control channel can run on this server, and it accepts exactly one of:
+#   status | start | stop | restart | logs <lines 1-500> | uname -s
+# Anything else is refused. It reads how Splunk runs here from /etc/opsx/splunkctl.conf (root-owned, never from OpsX):
+#   MODE=docker   CONTAINER=opsx-splunk
+#   MODE=systemd  UNIT=Splunkd            SPLUNK_HOME=/opt/splunk
+#   MODE=cli      SPLUNK_HOME=/opt/splunk SPLUNK_USER=splunk
+# Output is plain key=value lines (status) or log lines (logs). Exit: 0 done, 1 action failed, 2 refused, 3 not set up.
+# It never waits for Splunk to become ready: OpsX verifies that itself (service state + Splunk REST health).
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+CONF="${OPSX_SPLUNKCTL_CONF:-/etc/opsx/splunkctl.conf}"
+ACTION_TIMEOUT="${OPSX_SPLUNKCTL_TIMEOUT:-300}"
+
+refuse() { echo "refused: $1" >&2; exit 2; }
+
+# The request: SSH forced command passes it in SSH_ORIGINAL_COMMAND; SSM passes it as arguments. OpsX quotes each
+# word in single quotes; nothing else is accepted.
+if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
+  REQ="$SSH_ORIGINAL_COMMAND"
+else
+  REQ="$*"
+fi
+REQ="${REQ//\'/}"
+case "$REQ" in
+  *[!a-z0-9\ -]*) refuse "only plain words are accepted" ;;
+esac
+read -r WORD ARG EXTRA <<<"$REQ"
+[ -z "${EXTRA:-}" ] || refuse "too many words"
+
+case "${WORD:-}" in
+  status|start|stop|restart) [ -z "${ARG:-}" ] || refuse "$WORD takes no argument" ;;
+  logs)
+    case "${ARG:-}" in ''|*[!0-9]*) refuse "logs needs a line count" ;; esac
+    [ "${#ARG}" -le 3 ] && [ "$ARG" -ge 1 ] && [ "$ARG" -le 500 ] || refuse "logs takes 1-500 lines" ;;
+  uname) [ "${ARG:-}" = "-s" ] || refuse "only uname -s"; uname -s; exit 0 ;;
+  *) refuse "unknown request" ;;
+esac
+
+# SSH route: this program is the forced command of the user opsx-splunkctl. sudo doesn't pass SSH_ORIGINAL_COMMAND on, so the
+# request is read and checked above, as that user, and handed over as arguments. sudoers allows exactly this program.
+if [ "$(id -un)" = opsx-splunkctl ]; then exec sudo -n /usr/local/bin/opsx-splunkctl "$WORD" ${ARG:+"$ARG"}; fi
+
+# Settings: only these keys, only safe characters (the file is root's, but parse it rather than sourcing it).
+MODE="" CONTAINER="" UNIT="" SPLUNK_HOME="/opt/splunk" SPLUNK_USER="splunk"
+[ -r "$CONF" ] || { echo "state=unknown"; echo "detail=Not set up: $CONF is missing." ; exit 3; }
+while IFS='=' read -r k v; do
+  case "$k" in ''|\#*) continue ;; esac
+  case "$v" in *[!A-Za-z0-9_./@:-]*) refuse "unsafe value for $k in $CONF" ;; esac
+  case "$k" in
+    MODE) MODE="$v" ;; CONTAINER) CONTAINER="$v" ;; UNIT) UNIT="$v" ;;
+    SPLUNK_HOME) SPLUNK_HOME="$v" ;; SPLUNK_USER) SPLUNK_USER="$v" ;;
+    *) refuse "unknown key $k in $CONF" ;;
+  esac
+done < "$CONF"
+case "$MODE" in
+  docker) [ -n "$CONTAINER" ] || { echo "detail=CONTAINER is not set."; exit 3; } ;;
+  systemd) [ -n "$UNIT" ] || { echo "detail=UNIT is not set."; exit 3; } ;;
+  cli) [ -x "$SPLUNK_HOME/bin/splunk" ] || { echo "detail=$SPLUNK_HOME/bin/splunk not found."; exit 3; } ;;
+  *) echo "detail=MODE must be docker, systemd or cli."; exit 3 ;;
+esac
+
+one_line() { tr -d '\r' | tr '\n' ' ' | sed 's/ *$//' | cut -c1-300; }
+
+version() {
+  local f
+  if [ "$MODE" = docker ]; then
+    docker exec "$CONTAINER" cat /opt/splunk/etc/splunk.version 2>/dev/null | sed -n 's/^VERSION=//p' | head -1
+  else
+    f="$SPLUNK_HOME/etc/splunk.version"
+    [ -r "$f" ] && sed -n 's/^VERSION=//p' "$f" | head -1
+  fi
+}
+
+status() {
+  local state="unknown" since="" pid="" detail="" out
+  case "$MODE" in
+    docker)
+      if out=$(docker container inspect -f '{{.State.Status}} {{.State.StartedAt}} {{.State.Pid}}' "$CONTAINER" 2>&1); then
+        read -r s since pid <<<"$out"
+        case "$s" in running) state=running ;; restarting) state=starting ;; exited|created|dead|paused) state=stopped ;; esac
+        detail="container $CONTAINER is $s"
+      else
+        detail="docker: $(echo "$out" | one_line)"
+      fi ;;
+    systemd)
+      if out=$(systemctl show "$UNIT" -p ActiveState -p SubState -p MainPID -p ActiveEnterTimestamp 2>&1); then
+        local a sub
+        a=$(echo "$out" | sed -n 's/^ActiveState=//p'); sub=$(echo "$out" | sed -n 's/^SubState=//p')
+        pid=$(echo "$out" | sed -n 's/^MainPID=//p'); since=$(echo "$out" | sed -n 's/^ActiveEnterTimestamp=//p')
+        case "$a" in active) state=running ;; activating|reloading) state=starting ;; inactive|failed) state=stopped ;; esac
+        [ "$pid" = 0 ] && pid=""
+        detail="unit $UNIT is $a ($sub)"
+      else
+        detail="systemctl: $(echo "$out" | one_line)"
+      fi ;;
+    cli)
+      out=$(runuser -u "$SPLUNK_USER" -- "$SPLUNK_HOME/bin/splunk" status 2>&1)
+      case "$out" in
+        *"splunkd is running"*) state=running; pid=$(echo "$out" | sed -n 's/.*PID: \([0-9]*\).*/\1/p' | head -1) ;;
+        *"splunkd is not running"*) state=stopped ;;
+      esac
+      detail="splunk status: $(echo "$out" | one_line)" ;;
+  esac
+  echo "opsx_splunkctl=1"
+  echo "mode=$MODE"
+  echo "state=$state"
+  echo "since=$since"
+  echo "pid=$pid"
+  echo "version=$(version | one_line)"
+  echo "detail=$detail"
+}
+
+act() {
+  local verb="$1"
+  case "$MODE" in
+    docker)
+      case "$verb" in
+        start) timeout "$ACTION_TIMEOUT" docker start "$CONTAINER" ;;
+        stop) timeout "$ACTION_TIMEOUT" docker stop --time 120 "$CONTAINER" ;;
+        restart) timeout "$ACTION_TIMEOUT" docker restart --time 120 "$CONTAINER" ;;
+      esac ;;
+    systemd) timeout "$ACTION_TIMEOUT" systemctl "$verb" "$UNIT" ;;
+    cli) timeout "$ACTION_TIMEOUT" runuser -u "$SPLUNK_USER" -- "$SPLUNK_HOME/bin/splunk" "$verb" --answer-yes --no-prompt ;;
+  esac
+}
+
+logs() {
+  local n="$1" f
+  if [ "$MODE" = docker ]; then
+    docker exec "$CONTAINER" tail -n "$n" /opt/splunk/var/log/splunk/splunkd.log 2>/dev/null || docker logs --tail "$n" "$CONTAINER" 2>&1
+  else
+    f="$SPLUNK_HOME/var/log/splunk/splunkd.log"
+    if [ -r "$f" ]; then tail -n "$n" "$f"
+    elif [ "$MODE" = systemd ]; then journalctl -u "$UNIT" -n "$n" --no-pager 2>&1
+    else echo "splunkd.log not readable at $f" >&2; return 1
+    fi
+  fi
+}
+
+case "$WORD" in
+  status) status ;;
+  logs) logs "$ARG" ;;
+  start|stop|restart)
+    if out=$(act "$WORD" 2>&1); then
+      echo "result=sent"; echo "detail=$(echo "$out" | one_line)"
+    else
+      code=$?
+      echo "result=failed"; echo "detail=exit $code: $(echo "$out" | one_line)"
+      exit 1
+    fi ;;
+esac

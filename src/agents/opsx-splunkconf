@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# OpsX Splunk configuration reader (ADR-0014). Install as /usr/local/bin/opsx-splunkconf, owned by root, mode 0755,
+# with its helper /usr/local/lib/opsx/splunkconf.py (root-owned, 0644). Read-only. It is the ONLY thing OpsX's
+# configuration channel can run on this server, and it accepts exactly one of:
+#   info|list|read|find|stat|btool|check <base64url JSON>  |  uname -s
+# It never writes: the write verbs exist only behind /usr/local/bin/opsx-splunkconf-apply (a separate channel).
+# Anything else is refused. How Splunk runs here comes from /etc/opsx/splunkctl.conf (root-owned, never from OpsX).
+# The helper runs with Splunk's own Python AS THE SPLUNK USER (never root), checks every path against the allowed
+# Splunk locations and hides secret values before printing. Exit: 0 answered, 2 refused, 3 not set up, 4 failed.
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+CONF="${OPSX_SPLUNKCTL_CONF:-/etc/opsx/splunkctl.conf}"
+HELPER="${OPSX_SPLUNKCONF_HELPER:-/usr/local/lib/opsx/splunkconf.py}"
+TIMEOUT="${OPSX_SPLUNKCONF_TIMEOUT:-100}"
+
+refuse() { echo "refused: $1" >&2; exit 2; }
+
+# SSH forced command passes the request in SSH_ORIGINAL_COMMAND; SSM passes it as arguments. OpsX quotes each word.
+if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then REQ="$SSH_ORIGINAL_COMMAND"; else REQ="$*"; fi
+REQ="${REQ//\'/}"
+case "$REQ" in *[!A-Za-z0-9_\ -]*) refuse "only plain words are accepted" ;; esac
+read -r VERB ARG EXTRA <<<"$REQ"
+[ -z "${EXTRA:-}" ] || refuse "too many words"
+case "${VERB:-}" in
+  info|list|read|find|stat|btool|check) ;;
+  uname) [ "${ARG:-}" = "-s" ] || refuse "only uname -s"; uname -s; exit 0 ;;
+  *) refuse "unknown request" ;;
+esac
+ARG="${ARG:-e30}" # {} in base64url
+[ "${#ARG}" -le 2000 ] || refuse "argument too long"
+case "$ARG" in *[!A-Za-z0-9_-]*) refuse "the argument must be base64url" ;; esac
+
+# SSH route: this program is the forced command of the user opsx-splunkconf. sudo doesn't pass SSH_ORIGINAL_COMMAND on, so the
+# request is read and checked above, as that user, and handed over as arguments. sudoers allows exactly this program.
+if [ "$(id -un)" = opsx-splunkconf ]; then exec sudo -n /usr/local/bin/opsx-splunkconf "$VERB" "$ARG"; fi
+
+MODE="" CONTAINER="" UNIT="" SPLUNK_HOME="/opt/splunk" SPLUNK_USER="splunk"
+[ -r "$CONF" ] || { echo "not set up: $CONF is missing" >&2; exit 3; }
+[ -r "$HELPER" ] || { echo "not set up: $HELPER is missing" >&2; exit 3; }
+while IFS='=' read -r k v; do
+  case "$k" in ''|\#*) continue ;; esac
+  case "$v" in *[!A-Za-z0-9_./@:-]*) refuse "unsafe value for $k in $CONF" ;; esac
+  case "$k" in
+    MODE) MODE="$v" ;; CONTAINER) CONTAINER="$v" ;; UNIT) UNIT="$v" ;;
+    SPLUNK_HOME) SPLUNK_HOME="$v" ;; SPLUNK_USER) SPLUNK_USER="$v" ;;
+    *) refuse "unknown key $k in $CONF" ;;
+  esac
+done < "$CONF"
+[ "$SPLUNK_USER" != root ] || refuse "the reader never runs as root; set SPLUNK_USER in $CONF"
+
+case "$MODE" in
+  docker)
+    [ -n "$CONTAINER" ] || { echo "not set up: CONTAINER is not set" >&2; exit 3; }
+    exec timeout "$TIMEOUT" docker exec -i -u "$SPLUNK_USER" -e "OPSX_SPLUNK_HOME=$SPLUNK_HOME" "$CONTAINER" \
+      "$SPLUNK_HOME/bin/splunk" cmd python3 - "$VERB" "$ARG" < "$HELPER" ;;
+  systemd|cli)
+    [ -x "$SPLUNK_HOME/bin/splunk" ] || { echo "not set up: $SPLUNK_HOME/bin/splunk not found" >&2; exit 3; }
+    exec timeout "$TIMEOUT" runuser -u "$SPLUNK_USER" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/tmp \
+      "OPSX_SPLUNK_HOME=$SPLUNK_HOME" "$SPLUNK_HOME/bin/splunk" cmd python3 - "$VERB" "$ARG" < "$HELPER" ;;
+  *) echo "not set up: MODE must be docker, systemd or cli" >&2; exit 3 ;;
+esac
