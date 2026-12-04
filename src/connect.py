@@ -640,7 +640,8 @@ def review():
 def main():
     place = where()
     try:
-        if time.time() > P["exp"] and "--review" not in sys.argv:
+        # Removing and reviewing work any time: they only delete or show what OpsX made, with the person's own rights.
+        if time.time() > P["exp"] and not {"--review", "--remove"} & set(sys.argv):
             raise Stop("This command expired; nothing was changed. Copy a new one on the OpsX page and run that.")
         if "--review" in sys.argv:
             review()
