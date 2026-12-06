@@ -55,10 +55,11 @@ def call(method, path, data=None, ok404=False):
         sys.exit("Splunk answered %d to %s %s: %s" % (e.code, method, path, e.read(400).decode("utf-8", "replace")))
 info = call("GET", "/services/server/info")["entry"][0]["content"]
 print("Splunk %s on %s" % (info.get("version"), info.get("serverName")), file=sys.stderr)
-print("This creates the role opsx_reader (search and health only, all indexes), the user opsx_reader and a 90-day token.", file=sys.stderr)
+print("This creates the role opsx_reader (search, health and licence reading only, all indexes), the user opsx_reader and a 90-day token.", file=sys.stderr)
 if ask("Continue? [y/N] ").lower() != "y":
     sys.exit("Nothing was changed.")
-role = {"imported_roles": ["user"], "capabilities": ["list_health"], "srchIndexesAllowed": ["*", "_internal", "_introspection"]}
+# Read-only: list_health for the health report, license_read for the licensed volume (GET /services/licenser/*).
+role = {"imported_roles": ["user"], "capabilities": ["list_health", "license_read"], "srchIndexesAllowed": ["*", "_internal", "_introspection"]}
 if call("GET", "/services/authorization/roles/opsx_reader", ok404=True) is None:
     call("POST", "/services/authorization/roles", dict(role, name="opsx_reader"))
 else:
