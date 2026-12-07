@@ -2,10 +2,10 @@
 # OpsX recovery agent (ADR-0016). Install as /usr/local/bin/opsx-recover, owned by root, mode 0755, with its helper
 # /usr/local/lib/opsx/recover.py (root, 0644) and settings /etc/opsx/recovery.conf (root, 0644). It is the ONLY thing
 # OpsX's recovery channel can run on this server, and it accepts exactly one of:
-#   info|discover|inventory|prepare|start|status|cancel|cleanup <base64url JSON>  |  uname -s
+#   info|discover|inventory|prepare|start|status|cancel|cleanup|seal|restore_prepare|restore_start <base64url JSON>  |  uname -s
 # It runs as root, because an export must read what every application owns. It never returns file content to OpsX:
-# discovery answers with metadata (what is installed, where, how big); exports (from P6.3) send encrypted data only to
-# the stores allowed in recovery.conf. Through SSM it runs as root; through SSH the user opsx-recover may run exactly
+# discovery answers with metadata (what is installed, where, how big); exports run only plans signed by OpsX and send
+# age-encrypted parts only to the stores allowed in recovery.conf. Through SSM it runs as root; through SSH the user opsx-recover may run exactly
 # this program with sudo. Exit: 0 answered, 2 refused, 3 not set up, 4 failed.
 set -u
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -22,7 +22,7 @@ case "$REQ" in *[!A-Za-z0-9_\ -]*) refuse "only plain words are accepted" ;; esa
 read -r VERB ARG EXTRA <<<"$REQ"
 [ -z "${EXTRA:-}" ] || refuse "too many words"
 case "${VERB:-}" in
-  info|discover|inventory|prepare|start|status|cancel|cleanup) ;;
+  info|discover|inventory|prepare|start|status|cancel|cleanup|seal|restore_prepare|restore_start) ;;
   uname) [ "${ARG:-}" = "-s" ] || refuse "only uname -s"; uname -s; exit 0 ;;
   *) refuse "unknown request" ;;
 esac

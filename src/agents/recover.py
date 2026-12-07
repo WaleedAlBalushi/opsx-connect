@@ -1,10 +1,10 @@
 # OpsX recovery agent helper (ADR-0016). Started by /usr/local/bin/opsx-recover as root, with the system Python in
 # isolated mode:  python3 -I recover.py <verb> <base64url-json>
-# Verbs in this version: info | discover | inventory. The export verbs (prepare, start, status, cancel, cleanup) arrive
-# with P6.3 and are refused until then.
-# Discovery is READ-ONLY: it lists what is installed and where, measures sizes and reports what it couldn't read. It
-# never returns file content: names, paths, sizes, versions and counts only. The one thing it writes is its own
-# inventory file under /var/lib/opsx-recover (mode 600).
+# Verbs: info | discover | inventory (read-only) · prepare | start | status | cancel | cleanup | seal (exports) ·
+# restore_prepare | restore_start (restoring a package onto this server).
+# Discovery is READ-ONLY: it lists what is installed and where, measures sizes and reports what it couldn't read.
+# Exports run only a plan signed by OpsX (Ed25519, key in recovery.conf) and send only age-encrypted parts to a store
+# allowed in recovery.conf. No verb ever returns file content to OpsX: names, paths, sizes, hashes and status only.
 # Output: one line "OPSXRC1 <base64(zlib(json))>". Exit: 0 answered, 2 refused, 3 not set up, 4 failed.
 # Python 3.6+, standard library only (runs on the servers' own Python, like the file reader).
 import base64
@@ -23,7 +23,7 @@ import sys
 import time
 import zlib
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 MARK = "OPSXRC1 "
 BUDGET = 22000  # characters; SSM keeps 24,000 of stdout
 PAGE_BYTES = 11000  # compressed inventory bytes per "inventory" answer
@@ -33,7 +33,8 @@ if os.environ.get("OPSX_RECOVER_TEST") == "1":  # local tests only; the wrapper 
     CONF = os.environ.get("OPSX_RECOVER_CONF", CONF)
     STATE = os.environ.get("OPSX_RECOVER_STATE", STATE)
 ALWAYS_DENY = ["/proc", "/sys", "/dev", "/run"]
-CONF_KEYS = {"ROOTS", "DENY", "STAGING_MAX", "RATE_LIMIT", "STORES", "SIGNING_KEY"}
+CONF_KEYS = {"ROOTS", "DENY", "STAGING_MAX", "RATE_LIMIT", "STORES", "SIGNING_KEY", "KEYS_DIR"}
+LIB = os.path.dirname(os.path.abspath(__file__))  # opsx-restore and README-RESTORE.md are installed next to this file
 START = time.time()
 DEADLINE = START + 240  # the wrapper stops everything at 290 s
 SIZE_DEADLINE = START + 210
@@ -721,6 +722,42 @@ def container_apps(docker):
     return apps
 
 
+def detect_wazuh(secrets, measure_queue):
+    """Wazuh manager (and indexer/dashboard configuration) on this host. Partly supported: configuration, rules, agent
+    keys and alert logs are captured as files; the indexer's data needs the indexer's own snapshot."""
+    if not os.path.isfile("/var/ossec/bin/wazuh-control"):
+        return []
+    rc, ver = run(["/var/ossec/bin/wazuh-control", "info", "-v"], 10)
+    roles = [("/var/ossec/etc", "manager configuration, agent keys, shared agent configuration"), ("/var/ossec/ruleset", "built-in rules and decoders"),
+             ("/var/ossec/api/configuration", "API configuration"), ("/var/ossec/logs/alerts", "alert log files"), ("/var/ossec/logs/archives", "archived events"),
+             ("/var/ossec/queue/agents-timestamp", "agent registration times"), ("/var/ossec/queue/rids", "agent message counters"),
+             ("/var/ossec/var/multigroups", "agent multi-groups"), ("/etc/wazuh-indexer", "indexer configuration"), ("/etc/wazuh-dashboard", "dashboard configuration"),
+             ("/etc/filebeat", "Filebeat (alerts to the indexer) configuration")]
+    paths = [{"path": p, "role": why} for p, why in roles if os.path.exists(p)]
+    for p in paths:
+        measure_queue.append((p["path"], 1))
+    app = {"adapter": "wazuh", "name": "Wazuh", "support": "partial", "version": ver.strip() if rc == 0 else None, "home": "/var/ossec",
+           "running": any(os.path.exists("/var/ossec/var/run/%s.pid" % d) or bool(glob_pids(d)) for d in ("wazuh-analysisd", "wazuh-remoted")),
+           "paths": paths, "warnings": ["Partly supported: configuration, rules, agent keys and alert logs are captured; restore onto the same Wazuh version, installed first."]}
+    if os.path.isdir("/var/lib/wazuh-indexer"):
+        app["indexerData"] = "/var/lib/wazuh-indexer"
+        measure_queue.append(("/var/lib/wazuh-indexer", 2))
+        app["warnings"].append("The Wazuh indexer's data (/var/lib/wazuh-indexer) isn't copied as files: use the indexer's snapshot feature for alert history.")
+    if os.path.exists("/var/ossec/etc/client.keys"):
+        secrets.append({"class": "credential", "path": "/var/ossec/etc/client.keys", "why": "Wazuh agent keys; without them every agent must enrol again"})
+    for p in ("/etc/wazuh-indexer/certs", "/etc/wazuh-dashboard/certs", "/etc/filebeat/certs"):
+        if os.path.isdir(p):
+            secrets.append({"class": "private-key", "path": p, "why": "Wazuh TLS certificates and their private keys"})
+    return [app]
+
+
+def glob_pids(name):
+    try:
+        return [e.name for e in os.scandir("/proc") if e.name.isdigit() and (read_text("/proc/%s/comm" % e.name, 64) or "").strip() == name[:15]]
+    except OSError:
+        return []
+
+
 def candidate_folders(claimed, measure_queue):
     """Folders that often hold application data no adapter knows: offered to the generic files adapter."""
     res = []
@@ -906,7 +943,8 @@ def v_info(_a, conf):
     osr = kv_file("/etc/os-release")
     out({"opsx_recover": 1, "version": VERSION, "root": os.geteuid() == 0, "host": socket.gethostname(), "os": osr.get("PRETTY_NAME"),
          "arch": os.uname().machine, "python": "%d.%d.%d" % sys.version_info[:3], "roots": conf["ROOTS"], "deny": conf["DENY"],
-         "lastDiscovery": last, "verbs": ["info", "discover", "inventory"]})
+         "lastDiscovery": last, "verbs": sorted(VERBS), "tools": {t: bool(shutil.which(t, path=RUN_ENV["PATH"])) for t in ("tar", "age", "zstd", "openssl")},
+         "exports": bool((conf.get("SIGNING_KEY") or "").strip()), "stores": allowed_stores(conf)})
 
 
 def summary_of(inv):
@@ -960,6 +998,7 @@ def v_discover(_a, conf):
     apps += detect_postgres(procs, queue, apps)
     docker = docker_state(queue, secrets)
     apps += container_apps(docker)
+    apps += detect_wazuh(secrets, queue)
     users, groups = users_groups({a.get("owner") for a in apps if a.get("owner")})
     find_secrets(users, secrets)
     claimed = [p["path"] for a in apps for p in a.get("paths", [])]
@@ -1005,17 +1044,897 @@ def v_inventory(a, _conf):
     out({"page": page, "pages": pages, "sha256": digest, "data": base64.b64encode(blob[page * PAGE_BYTES:(page + 1) * PAGE_BYTES]).decode("ascii")})
 
 
-VERBS = {"info": v_info, "discover": v_discover, "inventory": v_inventory}
-LATER = ("prepare", "start", "status", "cancel", "cleanup")
+# ---- Exports and restores (P6.3–P6.5) ----------------------------------------------------------------------------------
+# A plan arrives in chunks (prepare), signed by OpsX with its Ed25519 key; the agent checks the signature against
+# SIGNING_KEY in recovery.conf and every path against ROOTS/DENY before it accepts it. `start` runs the plan in the
+# background (_run); `status` reports progress. Each stream (a tar of folders, a database dump, a Docker image) is
+# compressed, cut into parts of partBytes, and each part is a separate age file for the plan's recipients, so a damaged
+# part loses only that part. Only ciphertext touches the disk, and only ciphertext leaves the server.
+
+JOBS = os.path.join(STATE, "jobs")
+KEYS_DIR_DEFAULT = "/etc/opsx/recovery-keys"
+ADAPTER_NAMES = ("linux", "files", "postgresql", "docker", "splunk", "opsx", "wazuh")
+LINUX_PATHS = ["/etc/systemd/system", "/etc/cron.d", "/etc/crontab", "/var/spool/cron", "/etc/sysctl.d", "/etc/security/limits.d",
+               "/etc/logrotate.d", "/etc/profile.d", "/etc/default"]
+PLAN_TTL = 24 * 3600
+
+
+def job_id(a):
+    job = str(a.get("job") or "")
+    if not re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", job):
+        fail("job must be an OpsX job id", "refused")
+    return job
+
+
+def jdir(job, *rest):
+    return os.path.join(JOBS, job, *rest)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, obj, mode=0o600):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, separators=(",", ":"), sort_keys=True)
+    os.replace(tmp, path)
+
+
+def set_state(job, **kw):
+    p = jdir(job, "state.json")
+    st = read_json(p, {}) or {}
+    st.update(kw)
+    st["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    write_json(p, st)
+    return st
+
+
+def signing_pem(conf):
+    key = (conf.get("SIGNING_KEY") or "").strip()
+    if not key:
+        fail("exports aren't enabled on this server: recovery.conf has no SIGNING_KEY. Run the agent install again with the command OpsX shows.", "not_set_up")
+    try:
+        der = base64.b64decode(key, validate=True)
+    except (ValueError, TypeError):
+        fail("SIGNING_KEY in recovery.conf isn't base64", "not_set_up")
+    b64 = base64.b64encode(der).decode("ascii")
+    return "-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n" % "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+
+
+def verify_signature(conf, payload, sig_b64, where):
+    """True when OpsX's key signed `payload` (bytes). OpenSSL 3: pkeyutl -verify -rawin (Ed25519)."""
+    pem = signing_pem(conf)
+    try:
+        sig = base64.b64decode(sig_b64, validate=True)
+    except (ValueError, TypeError):
+        return False
+    os.makedirs(where, mode=0o700, exist_ok=True)
+    files = {}
+    for name, data in (("key.pem", pem.encode()), ("payload", payload), ("sig", sig)):
+        p = os.path.join(where, ".verify." + name)
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        files[name] = p
+    rc, _ = run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", files["key.pem"], "-rawin", "-in", files["payload"], "-sigfile", files["sig"]], 20)
+    for p in files.values():
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return rc == 0
+
+
+def allowed_stores(conf):
+    return [s.strip() for s in (conf.get("STORES") or "").split(",") if s.strip()]
+
+
+def store_allowed(conf, store):
+    allowed = allowed_stores(conf)
+    if not allowed:
+        return "recovery.conf allows no store (STORES): reinstall the agent with --store"
+    if store.get("kind") == "folder":
+        p = os.path.normpath(str(store.get("path") or ""))
+        if not p.startswith("/"):
+            return "the store folder must be an absolute path"
+        if any(s.startswith("folder:") and under(p, os.path.normpath(s[7:])) for s in allowed):
+            return None
+        return "the folder %s isn't an allowed store in recovery.conf" % p
+    if store.get("kind") == "opsx":
+        u = str(store.get("url") or "")
+        if not re.match(r"^https?://[A-Za-z0-9.\-:\[\]]+(/[A-Za-z0-9._~/%\-]*)?$", u):
+            return "the store address isn't a plain http(s) URL"
+        if any(re.match(r"^https?://", s) and (u == s.rstrip("/") or u.startswith(s.rstrip("/") + "/")) for s in allowed):
+            return None
+        return "%s isn't an allowed store in recovery.conf" % u.split("/api/")[0]
+    return "unknown store kind"
+
+
+def in_scope(conf, p):
+    p = os.path.normpath(p)
+    if not p.startswith("/"):
+        return "%s isn't an absolute path" % p
+    if any(under(p, d) for d in conf["DENY"]):
+        return "%s is denied in recovery.conf" % p
+    if not any(under(p, r) for r in conf["ROOTS"]):
+        return "%s is outside the roots allowed in recovery.conf" % p
+    return None
+
+
+def check_plan(plan, job, kind, conf):
+    if plan.get("format") != "opsx-plan/1" or plan.get("kind") != kind or plan.get("job") != job:
+        fail("the plan isn't an OpsX %s plan for job %s" % (kind, job), "refused")
+    if plan.get("host") != socket.gethostname():
+        fail("the plan is for %s, this server is %s" % (plan.get("host"), socket.gethostname()), "refused")
+    try:
+        exp = time.mktime(time.strptime(plan.get("expiresAt", ""), "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+    except ValueError:
+        fail("the plan has no valid expiry", "refused")
+    if exp < time.time():
+        fail("the plan expired at %s; ask OpsX for a new one" % plan.get("expiresAt"), "refused")
+    if kind == "export":
+        r = plan.get("recipients")
+        if not isinstance(r, list) or not r or not all(isinstance(x, str) and re.match(r"^age1[0-9a-z]{58}$", x) for x in r):
+            fail("the plan has no valid age recipients", "refused")
+        why = store_allowed(conf, plan.get("store") or {})
+        if why:
+            fail(why, "refused")
+        comps = plan.get("components")
+        if not isinstance(comps, list) or not comps:
+            fail("the plan has no components", "refused")
+        names = set()
+        for c in comps:
+            if c.get("adapter") not in ADAPTER_NAMES or not re.match(r"^[a-z0-9][a-z0-9._-]{0,60}$", str(c.get("name", ""))) or c["name"] in names:
+                fail("component %r isn't valid" % c.get("name"), "refused")
+            names.add(c["name"])
+            for p in list(c.get("paths") or []) + [v.get("mountpoint") for v in c.get("volumes") or [] if isinstance(v, dict)]:
+                if p:
+                    why = in_scope(conf, p)
+                    if why:
+                        fail("component %s: %s" % (c["name"], why), "refused")
+        pb = plan.get("partBytes")
+        if not isinstance(pb, int) or pb < (1 << 20) or pb > (4 << 30):
+            fail("partBytes must be between 1 MiB and 4 GiB", "refused")
+    else:
+        why = store_allowed(conf, plan.get("source") or {})
+        if why:
+            fail(why, "refused")
+
+
+def v_prepare(a, conf, kind="export"):
+    """One chunk of a signed plan: {job, seq, of, data}; the last call adds {sig}. Nothing runs until `start`."""
+    job = job_id(a)
+    seq, of, data = a.get("seq"), a.get("of"), a.get("data")
+    if not isinstance(seq, int) or not isinstance(of, int) or not 0 <= seq < of <= 64 or not isinstance(data, str):
+        fail("prepare needs seq, of and data", "refused")
+    d = jdir(job)
+    st = read_json(os.path.join(d, "state.json"), {}) or {}
+    if st.get("state") in ("running",):
+        fail("job %s is running" % job, "refused")
+    os.makedirs(os.path.join(d, "chunks"), mode=0o700, exist_ok=True)
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (ValueError, TypeError):
+        fail("data isn't base64", "refused")
+    with open(os.path.join(d, "chunks", "%02d" % seq), "wb") as f:
+        f.write(raw)
+    have = sorted(os.listdir(os.path.join(d, "chunks")))
+    if not a.get("sig") or len(have) < of:
+        out({"job": job, "received": len(have), "of": of})
+    payload = b"".join(open(os.path.join(d, "chunks", "%02d" % i), "rb").read() for i in range(of))
+    if not verify_signature(conf, payload, a["sig"], d):
+        shutil.rmtree(os.path.join(d, "chunks"), ignore_errors=True)
+        fail("the plan's signature doesn't match OpsX's key in recovery.conf: refused", "refused")
+    try:
+        plan = json.loads(payload.decode("utf-8"))
+    except ValueError:
+        fail("the plan isn't JSON", "refused")
+    check_plan(plan, job, kind, conf)
+    shutil.rmtree(os.path.join(d, "chunks"), ignore_errors=True)
+    write_json(os.path.join(d, "plan.json"), plan)
+    checks = preflight(plan, conf, kind)
+    st = set_state(job, kind=kind, state="prepared", plan=plan.get("package") or plan.get("job"), checks=checks, error=None)
+    out({"job": job, "prepared": True, "checks": checks, "ok": all(c["ok"] for c in checks)})
+
+
+def preflight(plan, conf, kind):
+    res = []
+    for t in ("tar", "age", "zstd", "openssl"):
+        res.append({"name": t, "ok": bool(shutil.which(t, path=RUN_ENV["PATH"])), "detail": "" if shutil.which(t, path=RUN_ENV["PATH"]) else "not installed (apt/dnf install %s)" % t})
+    try:
+        sv = os.statvfs(STATE)
+        free = sv.f_bavail * sv.f_frsize
+    except OSError:
+        free = 0
+    need = 2 * int(plan.get("partBytes") or (1 << 30)) + (64 << 20) if kind == "export" else int(plan.get("estimateBytes") or 0) * 2
+    res.append({"name": "space for staging in %s" % STATE, "ok": free >= need, "detail": "%d MiB free, %d MiB needed" % (free >> 20, need >> 20)})
+    store = plan.get("store") if kind == "export" else plan.get("source")
+    if (store or {}).get("kind") == "folder":
+        p = store["path"]
+        ok = os.path.isdir(p) and os.access(p, os.W_OK if kind == "export" else os.R_OK)
+        res.append({"name": "store folder %s" % p, "ok": ok, "detail": "" if ok else "missing or not writable"})
+        if ok and kind == "export" and plan.get("estimateBytes"):
+            sv = os.statvfs(p)
+            f2 = sv.f_bavail * sv.f_frsize
+            res.append({"name": "space in the store folder", "ok": f2 >= plan["estimateBytes"] * 1.05, "detail": "%d MiB free, about %d MiB needed" % (f2 >> 20, plan["estimateBytes"] >> 20)})
+    if kind == "restore":
+        keys = key_files(conf)
+        res.append({"name": "recovery key on this server", "ok": bool(keys), "detail": "%d key file(s) in %s" % (len(keys), conf.get("KEYS_DIR") or KEYS_DIR_DEFAULT) if keys
+                    else "put the recovery key in %s (root, mode 600): OpsX never holds it" % (conf.get("KEYS_DIR") or KEYS_DIR_DEFAULT)})
+    return res
+
+
+def key_files(conf):
+    d = conf.get("KEYS_DIR") or KEYS_DIR_DEFAULT
+    try:
+        return sorted(os.path.join(d, e.name) for e in os.scandir(d) if e.is_file() and e.name.endswith(".key"))
+    except OSError:
+        return []
+
+
+def v_start(a, conf):
+    job = job_id(a)
+    st = read_json(jdir(job, "state.json"))
+    if not st or not os.path.exists(jdir(job, "plan.json")):
+        fail("job %s isn't prepared" % job, "refused")
+    if st.get("state") == "running" and running(job):
+        fail("job %s is already running" % job, "refused")
+    if st.get("state") == "done":
+        fail("job %s is finished" % job, "refused")
+    if st.get("checks") and not all(c["ok"] for c in st["checks"]):
+        fail("the checks before the job failed: %s" % "; ".join("%s: %s" % (c["name"], c["detail"]) for c in st["checks"] if not c["ok"]), "refused")
+    phase = a.get("phase", st.get("nextPhase", 1))
+    if not isinstance(phase, int) or phase < 1 or phase > 2:
+        fail("phase must be 1 or 2", "refused")
+    try:
+        os.remove(jdir(job, "cancel"))
+    except OSError:
+        pass
+    set_state(job, state="running", phase=phase, error=None, startedAt=st.get("startedAt") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    log = open(jdir(job, "job.log"), "ab")
+    arg = base64.urlsafe_b64encode(json.dumps({"job": job, "phase": phase}).encode()).decode().rstrip("=")
+    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_run" if st.get("kind") == "export" else "_restore", arg],
+                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=RUN_ENV, cwd="/", start_new_session=True, close_fds=True)
+    out({"job": job, "started": True, "phase": phase})
+
+
+def running(job):
+    try:
+        f = open(jdir(job, "run.lock"), "a")
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+def v_status(a, _conf):
+    job = job_id(a)
+    st = read_json(jdir(job, "state.json"))
+    if not st:
+        fail("no job %s on this server" % job, "refused")
+    fresh = time.time() - os.path.getmtime(jdir(job, "state.json")) < 30  # a job that just started may not hold its lock yet
+    if st.get("state") == "running" and not fresh and not running(job):
+        st = set_state(job, state="interrupted", error=st.get("error") or "the job stopped without finishing (agent restart or reboot); start it again to resume")
+    res = {k: v for k, v in st.items() if k not in ("index", "report")}
+    big = st.get("index") or st.get("report")
+    if big is not None:
+        blob = base64.b64encode(zlib.compress(json.dumps(big, separators=(",", ":")).encode(), 9)).decode()
+        if len(blob) < BUDGET - 3000:
+            res["indexZ" if st.get("index") else "reportZ"] = blob
+        else:
+            res["tooLarge"] = True
+    out(res)
+
+
+def v_cancel(a, _conf):
+    job = job_id(a)
+    if not os.path.isdir(jdir(job)):
+        fail("no job %s on this server" % job, "refused")
+    open(jdir(job, "cancel"), "w").close()
+    st = read_json(jdir(job, "state.json"), {}) or {}
+    if st.get("state") != "running" or not running(job):
+        set_state(job, state="cancelled")
+    out({"job": job, "cancelling": True})
+
+
+def v_cleanup(a, _conf):
+    job = job_id(a)
+    if running(job):
+        fail("job %s is still running: cancel it first" % job, "refused")
+    shutil.rmtree(jdir(job), ignore_errors=True)
+    out({"job": job, "removed": True})
+
+
+def v_seal(a, conf):
+    """Writes OpsX's signature of PACKAGE.json into a folder store (an OpsX store gets it from OpsX directly)."""
+    job = job_id(a)
+    plan = read_json(jdir(job, "plan.json"))
+    st = read_json(jdir(job, "state.json"), {}) or {}
+    if not plan or st.get("state") != "done" or (plan.get("store") or {}).get("kind") != "folder":
+        fail("only a finished export to a folder store is sealed here", "refused")
+    pkg = os.path.join(plan["store"]["path"], plan["package"])
+    with open(os.path.join(pkg, "PACKAGE.json"), "rb") as f:
+        payload = f.read()
+    sig = str(a.get("sig") or "")
+    if not verify_signature(conf, payload, sig, jdir(job)):
+        fail("that signature doesn't match PACKAGE.json and OpsX's key", "refused")
+    with open(os.path.join(pkg, "PACKAGE.json.sig"), "w") as f:
+        f.write(sig + "\n")
+    set_state(job, sealed=True)
+    out({"job": job, "sealed": True})
+
+
+# ---- Stores -------------------------------------------------------------------------------------------------------------
+
+class FolderStore:
+    def __init__(self, path, package):
+        self.root = os.path.join(path, package)
+        os.makedirs(self.root, mode=0o700, exist_ok=True)
+
+    def put(self, name, src):
+        dst = os.path.join(self.root, name)
+        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+        shutil.move(src, dst + ".tmp")
+        os.replace(dst + ".tmp", dst)
+
+    def put_bytes(self, name, data):
+        dst = os.path.join(self.root, name)
+        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+        with open(dst + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(dst + ".tmp", dst)
+
+    def has(self, name, size):
+        try:
+            return os.path.getsize(os.path.join(self.root, name)) == size
+        except OSError:
+            return False
+
+    def local(self):
+        return True
+
+
+class OpsxStore:
+    """HTTP(S) PUT of each finished part to OpsX, with this job's one-time upload token. Retried with back-off."""
+
+    def __init__(self, url, token, pin=None):
+        import urllib.parse
+        self.u = urllib.parse.urlsplit(url)
+        self.base = self.u.path.rstrip("/")
+        self.token, self.pin = token, (pin or "").replace(":", "").lower()
+
+    def _conn(self):
+        import http.client
+        import ssl
+        if self.u.scheme == "https":
+            ctx = ssl.create_default_context()
+            if self.pin:  # a pinned self-signed certificate: checked by its SHA-256 below instead of a CA
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            c = http.client.HTTPSConnection(self.u.hostname, self.u.port or 443, timeout=120, context=ctx)
+            c.connect()
+            if self.pin and hashlib.sha256(c.sock.getpeercert(binary_form=True)).hexdigest() != self.pin:
+                c.close()
+                raise OSError("OpsX's certificate doesn't match the pinned fingerprint")
+            return c
+        return http.client.HTTPConnection(self.u.hostname, self.u.port or 80, timeout=120)
+
+    def _send(self, name, body, size, sha):
+        import urllib.parse
+        last = None
+        for attempt in range(5):
+            try:
+                c = self._conn()
+                if hasattr(body, "seek"):
+                    body.seek(0)
+                c.request("PUT", "%s?name=%s" % (self.base, urllib.parse.quote(name, safe="")), body=body,
+                          headers={"Authorization": "Bearer " + self.token, "Content-Length": str(size), "X-Content-Sha256": sha,
+                                   "X-OpsX-Request": "1", "Content-Type": "application/octet-stream"})
+                r = c.getresponse()
+                txt = r.read(2000).decode("utf-8", "replace")
+                c.close()
+                if r.status in (200, 201, 204):
+                    return
+                if r.status in (400, 401, 403, 404, 409, 413):
+                    raise PermissionError("OpsX refused %s: %d %s" % (name, r.status, txt[:200]))
+                last = "HTTP %d %s" % (r.status, txt[:200])
+            except PermissionError:
+                raise
+            except (OSError, Exception) as e:  # network trouble: retried
+                last = str(e)
+            time.sleep(min(60, 2 ** attempt * 3))
+        raise OSError("couldn't send %s to OpsX after 5 tries: %s" % (name, last))
+
+    def put(self, name, src):
+        size = os.path.getsize(src)
+        sha = hash_file(src)
+        with open(src, "rb") as f:
+            self._send(name, f, size, sha)
+        os.remove(src)
+
+    def put_bytes(self, name, data):
+        self._send(name, data, len(data), hashlib.sha256(data).hexdigest())
+
+    def has(self, name, size):
+        return False
+
+    def local(self):
+        return False
+
+
+def hash_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def open_store(plan):
+    s = plan["store"]
+    if s["kind"] == "folder":
+        return FolderStore(s["path"], plan["package"])
+    return OpsxStore(s["url"], s["token"], s.get("tlsPin"))
+
+
+# ---- The export runner (background) -------------------------------------------------------------------------------------
+
+class Cancelled(Exception):
+    pass
+
+
+def popen(argv, user=None, stdin=None):
+    exe = shutil.which(argv[0], path=RUN_ENV["PATH"]) if not argv[0].startswith("/") else argv[0]
+    if not exe:
+        raise OSError("%s isn't installed" % argv[0])
+    pre, env = None, dict(RUN_ENV)
+    if user and user != "root":
+        pw = pwd.getpwnam(user)
+        env["HOME"] = pw.pw_dir
+
+        def pre():
+            os.setgroups(os.getgrouplist(pw.pw_name, pw.pw_gid))
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+    return subprocess.Popen([exe] + list(argv[1:]), stdin=stdin if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, preexec_fn=pre, env=env, cwd="/")
+
+
+class Runner:
+    def __init__(self, job, plan, conf):
+        self.job, self.plan, self.conf = job, plan, conf
+        self.store = open_store(plan)
+        self.staging = jdir(job, "staging")
+        os.makedirs(self.staging, mode=0o700, exist_ok=True)
+        self.recipients = plan["recipients"]
+        self.part_bytes = int(plan["partBytes"])
+        self.rate = int(plan.get("rateLimit") or self.conf.get("RATE_LIMIT") or 0)
+        self.done = read_json(jdir(job, "done.json"), {"streams": {}}) or {"streams": {}}
+        self.bytes_in = sum(s.get("bytes", 0) for s in self.done["streams"].values())
+        self.t0 = time.time()
+        self.sent_window = (time.time(), 0)
+
+    def check_cancel(self, procs=()):
+        if os.path.exists(jdir(self.job, "cancel")):
+            for p in procs:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            raise Cancelled()
+
+    def throttle(self, n):
+        if not self.rate:
+            return
+        t, sent = self.sent_window
+        sent += n
+        should = sent / float(self.rate)
+        el = time.time() - t
+        if should > el:
+            time.sleep(min(5, should - el))
+        if time.time() - t > 10:
+            self.sent_window = (time.time(), 0)
+        else:
+            self.sent_window = (t, sent)
+
+    def progress(self, comp, stream, parts):
+        set_state(self.job, component=comp, stream=stream, bytesIn=self.bytes_in, partsDone=parts,
+                  rate=int(self.bytes_in / max(1.0, time.time() - self.t0)))
+
+    def stream(self, comp, sname, src_procs, compression, meta=None):
+        """Reads the last process's stdout, cuts it into parts, encrypts each with age, stores it. Returns the stream entry."""
+        key = "%s/%s" % (comp, sname)
+        prev = self.done["streams"].get(key)
+        if prev and prev.get("complete"):
+            return prev
+        src = src_procs[-1].stdout
+        h = hashlib.sha256()
+        parts, total, idx = [], 0, 0
+        while True:
+            self.check_cancel(src_procs)
+            name = "parts/%s/%s.%04d.age" % (comp, sname, idx)
+            tmp = os.path.join(self.staging, "%s.%s.%04d.age" % (comp, sname, idx))
+            argv = ["age", "-e"]
+            for r in self.recipients:
+                argv += ["-r", r]
+            enc = subprocess.Popen(argv + ["-o", tmp], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
+            n = 0
+            eof = False
+            while n < self.part_bytes:
+                b = src.read(min(1 << 20, self.part_bytes - n))
+                if not b:
+                    eof = True
+                    break
+                h.update(b)
+                enc.stdin.write(b)
+                n += len(b)
+                self.bytes_in += len(b)
+                self.throttle(len(b))
+                if n % (64 << 20) < (1 << 20):
+                    self.check_cancel(src_procs + [enc])
+                    self.progress(comp, sname, len(parts))
+            enc.stdin.close()
+            if enc.wait() != 0:
+                raise OSError("age failed: %s" % enc.stderr.read().decode("utf-8", "replace")[-200:])
+            if n == 0 and idx > 0:
+                os.remove(tmp)
+                break
+            size, sha = os.path.getsize(tmp), hash_file(tmp)
+            self.store.put(name, tmp)
+            parts.append({"name": name, "bytes": size, "sha256": sha})
+            total += n
+            idx += 1
+            self.progress(comp, sname, len(parts))
+            if eof:
+                break
+        errs = []
+        for p in src_procs:
+            err = p.stderr.read().decode("utf-8", "replace") if p.stderr else ""
+            rc = p.wait()
+            errs.append((os.path.basename(str(p.args[0])), rc, err.strip()[-300:]))
+        entry = {"name": sname, "kind": (meta or {}).get("kind", "tar"), "compression": compression, "bytes": total, "sha256": h.hexdigest(),
+                 "parts": [p["name"] for p in parts], "partFiles": parts, "meta": {k: v for k, v in (meta or {}).items() if k != "kind"}, "complete": True}
+        warn = []
+        for prog, rc, err in errs:
+            if prog == "tar" and rc == 1:
+                warn.append("some files changed while they were read (live copy): %s" % err[-160:])
+            elif rc != 0:
+                raise OSError("%s failed (exit %s): %s" % (prog, rc, err))
+        entry["warnings"] = warn
+        self.done["streams"][key] = entry
+        write_json(jdir(self.job, "done.json"), self.done)
+        return entry
+
+    def zstd(self, procs):
+        z = subprocess.Popen(["zstd", "-T0", "-3", "-q", "-c"], stdin=procs[-1].stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=RUN_ENV)
+        procs[-1].stdout.close()
+        return procs + [z]
+
+    def tar(self, comp, sname, paths, excludes, newer=None, cwd="/", extra=()):
+        rel = [os.path.relpath(p, cwd) if p.startswith("/") else p for p in paths if os.path.lexists(os.path.join(cwd, p))]
+        if not rel:
+            return None
+        argv = ["tar", "-c", "--posix", "--sparse", "--warning=no-file-changed", "--warning=no-file-removed", "-f", "-", "-C", cwd]
+        rc, h = run(["tar", "--help"], 10)
+        if "--acls" in (h or ""):
+            argv[2:2] = ["--xattrs", "--xattrs-include=*", "--acls"]
+        # Absolute exclusions match from the archive's root only (a folder named "proc" deeper down stays in);
+        # name patterns such as hot_* match anywhere.
+        absolute = sorted({os.path.relpath(e, cwd) for e in excludes if e.startswith("/") and under(e, cwd) and e != cwd})
+        if absolute:
+            argv += ["--anchored"] + ["--exclude=%s" % e for e in absolute] + ["--no-anchored"]
+        argv += list(extra)
+        if newer:
+            argv.append("--newer-mtime=@%d" % int(newer))
+        argv += ["--"] + rel
+        return self.stream(comp, sname, self.zstd([popen(argv)]), "zstd", {"kind": "tar"})
+
+
+def excludes_for(plan, conf, extra=()):
+    ex = set(conf["DENY"]) | {STATE, "/var/lib/opsx-restore"} | set(plan.get("exclude") or []) | set(extra)
+    s = plan.get("store") or {}
+    if s.get("kind") == "folder":
+        ex.add(s["path"])
+    return sorted(ex)
+
+
+def capture(r, comp, phase):
+    """Runs one component's capture for this phase. Returns its manifest entry."""
+    plan, conf = r.plan, r.conf
+    ad, name = comp["adapter"], comp["name"]
+    ex = excludes_for(plan, conf, comp.get("exclude") or [])
+    entry = {"name": name, "adapter": ad, "support": comp.get("support"), "paths": comp.get("paths") or [], "streams": [], "warnings": [],
+             "consistency": comp.get("consistency") or "live", "restore": comp.get("restore") or {}}
+    streams = entry["streams"]
+
+    def add(s):
+        if s:
+            streams.append(s)
+            entry["warnings"] += s.pop("warnings", [])
+
+    if ad in ("files", "wazuh"):
+        add(r.tar(name, "tar", comp["paths"], ex))
+        entry["counts"] = count_entries(comp["paths"], ex)
+    elif ad == "linux":
+        paths = [p for p in (comp.get("paths") or LINUX_PATHS) if os.path.lexists(p)]
+        entry["paths"] = paths
+        add(r.tar(name, "tar", paths, ex))
+        users, groups = users_groups(set(comp.get("users") or []))
+        for u in users:
+            try:
+                u["group"] = grp.getgrgid(u["gid"]).gr_name
+            except KeyError:
+                pass
+        entry["restore"] = {"users": users, "groups": groups}
+    elif ad == "postgresql":
+        own, port = comp.get("owner") or "postgres", comp.get("port")
+        if comp.get("container"):
+            c = comp["container"]
+            user = comp.get("dbUser") or "postgres"
+            add(r.stream(name, "dumpall", r.zstd([popen(["docker", "exec", c, "pg_dumpall", "-U", user])]), "zstd", {"kind": "pg_dumpall", "container": c}))
+            entry["restore"] = {"container": c, "user": user}
+        else:
+            pa = ["-p", str(port)] if port else []
+            add(r.stream(name, "globals", r.zstd([popen(["pg_dumpall", "--globals-only"] + pa, user=own)]), "zstd", {"kind": "pg_globals"}))
+            dbs = []
+            for db in comp.get("databases") or []:
+                rc, n = run(["psql", "-X", "-A", "-t", "-d", db] + pa + ["-c", "select count(*) from information_schema.tables where table_schema not in ('pg_catalog','information_schema')"], 30, as_user=own)
+                dbs.append({"name": db, "tables": int(n.strip()) if rc == 0 and n.strip().isdigit() else None})
+                add(r.stream(name, "db-" + re.sub(r"[^A-Za-z0-9_.-]", "_", db), [popen(["pg_dump", "-Fc", "-d", db] + pa, user=own)], None, {"kind": "pg_dump", "database": db}))
+            entry["restore"] = {"owner": own, "port": port, "version": comp.get("version"), "databases": dbs}
+        entry["consistency"] = "application"
+    elif ad == "docker":
+        if comp.get("paths"):
+            add(r.tar(name, "compose", comp["paths"], ex))
+        for v in comp.get("volumes") or []:
+            mp = v["mountpoint"]
+            if os.path.isdir(mp):
+                s = r.tar(name, "vol-" + re.sub(r"[^A-Za-z0-9_.-]", "_", v["name"]), ["."], [], cwd=mp)
+                if s:
+                    s["kind"] = "docker_volume"
+                    s["meta"] = {"volume": v["name"]}
+                    add(s)
+        for im in comp.get("localImages") or []:
+            ref = (im.get("tags") or [im["id"]])[0]
+            add(r.stream(name, "img-" + re.sub(r"[^A-Za-z0-9_.-]", "_", ref)[:60], r.zstd([popen(["docker", "image", "save", ref])]), "zstd", {"kind": "docker_image", "ref": ref}))
+        entry["restore"] = {"projects": comp.get("projects") or [], "volumes": [v["name"] for v in comp.get("volumes") or []],
+                            "localImages": comp.get("localImages") or [], "registryImages": comp.get("registryImages") or []}
+        entry["counts"] = count_entries(comp.get("paths") or [], ex)
+    elif ad == "opsx":
+        add(r.tar(name, "deploy", comp["paths"], ex))
+        if comp.get("dbContainer"):
+            add(r.stream(name, "db-opsx", [popen(["docker", "exec", comp["dbContainer"], "pg_dump", "-U", comp.get("dbUser") or "opsx", "-d", comp.get("dbName") or "opsx", "-Fc"])],
+                         None, {"kind": "pg_dump", "database": comp.get("dbName") or "opsx"}))
+        entry["restore"] = {"deployDir": comp["paths"][0] if comp.get("paths") else None, "envIncluded": bool(comp.get("envIncluded"))}
+        entry["consistency"] = "application"
+    elif ad == "splunk":
+        mode = comp.get("mode") or "live-no-hot"
+        if phase == 1:
+            extra = ["--exclude=hot_*"] if mode in ("live-no-hot", "two-pass") else []
+            add(r.tar(name, "pass1", comp["paths"], ex, extra=extra))
+        if phase == 2 and mode == "two-pass":
+            since = (read_json(jdir(r.job, "state.json"), {}) or {}).get("pass1StartedAt") or r.t0
+            add(r.tar(name, "pass2", comp["paths"], ex, newer=float(since) - 120))
+        entry["consistency"] = {"live-no-hot": "immutable (warm and cold buckets; hot buckets left out)", "live": "live (hot buckets crash-consistent at best)",
+                                "two-pass": "stopped (pass 2 taken while Splunk was stopped)"}.get(mode, mode)
+        rs = dict(comp.get("restore") or {})
+        rs.update({"home": comp.get("home"), "owner": comp.get("owner"), "arch": os.uname().machine, "indexes": comp.get("indexes") or [],
+                   "hotBucketsExcluded": mode == "live-no-hot"})
+        entry["restore"] = rs
+    return entry
+
+
+def count_entries(paths, ex, limit=2000000):
+    res = {}
+    for p in paths:
+        if not os.path.isdir(p):
+            res[p] = 1 if os.path.lexists(p) else 0
+            continue
+        n = 0
+        skip = [e for e in ex if e.startswith("/")]
+        for base, ds, fs in os.walk(p):
+            ds[:] = [d for d in ds if not any(under(os.path.join(base, d), e) for e in skip)]
+            n += len(ds) + len([f for f in fs if not any(under(os.path.join(base, f), e) for e in skip)])
+            if n > limit:
+                break
+        res[p] = n
+    return res
+
+
+def run_export(job, phase, conf):
+    global DEADLINE, SIZE_DEADLINE
+    DEADLINE = SIZE_DEADLINE = float("inf")
+    lock = open(jdir(job, "run.lock"), "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    plan = read_json(jdir(job, "plan.json"))
+    r = Runner(job, plan, conf)
+    st = read_json(jdir(job, "state.json"), {}) or {}
+    entries = {e["name"]: e for e in (st.get("entries") or [])}
+    try:
+        if phase == 1:
+            set_state(job, pass1StartedAt=st.get("pass1StartedAt") or time.time())
+        for comp in plan["components"]:
+            if phase == 2 and not (comp["adapter"] == "splunk" and comp.get("mode") == "two-pass"):
+                continue
+            set_state(job, component=comp["name"])
+            e = capture(r, comp, phase)
+            old = entries.get(comp["name"])
+            if old and phase == 2:
+                old["streams"] += e["streams"]
+                old["consistency"] = e["consistency"]
+                old["restore"] = e["restore"]
+            else:
+                entries[comp["name"]] = e
+            set_state(job, entries=list(entries.values()))
+        needs_two = any(c["adapter"] == "splunk" and c.get("mode") == "two-pass" for c in plan["components"])
+        if phase == 1 and needs_two:
+            set_state(job, state="waiting", nextPhase=2, component=None,
+                      note="pass 1 done: stop Splunk (the approved stop), then start phase 2 for the short copy")
+            return
+        index = finish(r, list(entries.values()))
+        set_state(job, state="done", finishedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), index=index, component=None)
+        shutil.rmtree(r.staging, ignore_errors=True)
+    except Cancelled:
+        set_state(job, state="cancelled", error="cancelled by a person")
+        shutil.rmtree(r.staging, ignore_errors=True)
+    except Exception as e:  # kept for resume: finished streams are skipped next time
+        set_state(job, state="failed", error="%s: %s" % (type(e).__name__, str(e)[:400]))
+
+
+def finish(r, entries):
+    plan = r.plan
+    facts = host_facts()
+    src = dict(facts)
+    src["os"] = {"name": facts["os"]["pretty"], "id": facts["os"]["id"], "version": facts["os"]["version"], "family": facts["os"]["family"]}
+    files = []
+    for e in entries:
+        e["bytes"] = sum(s.get("bytes", 0) for s in e["streams"])
+        for s in e["streams"]:
+            files += s.pop("partFiles", [])
+            s.pop("complete", None)
+    manifest = {"format": "opsx-manifest/1", "package": plan["package"], "id": plan["job"], "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "agentVersion": VERSION, "source": src, "components": entries, "exclusions": plan.get("exclusions") or [],
+                "secrets": plan.get("secrets") or [], "notPortable": plan.get("notPortable") or []}
+    blob = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    tmp = os.path.join(r.staging, "manifest.age")
+    argv = ["age", "-e"]
+    for x in r.recipients:
+        argv += ["-r", x]
+    p = subprocess.run(argv + ["-o", tmp], input=blob, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
+    if p.returncode != 0:
+        raise OSError("age failed on the manifest: %s" % p.stderr.decode("utf-8", "replace")[-200:])
+    files.append({"name": "manifest.age", "bytes": os.path.getsize(tmp), "sha256": hash_file(tmp)})
+    r.store.put("manifest.age", tmp)
+    for src_name, dst in (("opsx-restore", "restore/opsx-restore"), ("README-RESTORE.md", "README-RESTORE.md")):
+        path = os.path.join(LIB, src_name)
+        if os.path.isfile(path):
+            data = open(path, "rb").read()
+            r.store.put_bytes(dst, data)
+            files.append({"name": dst, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    if plan.get("signingKeyPem"):
+        data = plan["signingKeyPem"].encode()
+        r.store.put_bytes("restore/opsx-signing-key.pem", data)
+        files.append({"name": "restore/opsx-signing-key.pem", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    failed = [e["name"] for e in entries if not e["streams"] and e["adapter"] not in ("linux",)]
+    index = {"format": "opsx-recovery/1", "package": plan["package"], "id": plan["job"], "createdAt": manifest["createdAt"], "server": plan.get("serverName") or facts["hostname"],
+             "agentVersion": VERSION, "restoreMinVersion": "1.0.0", "recipients": plan.get("keyFingerprints") or [], "encryption": "age-encryption.org/v1",
+             "compression": "zstd", "partBytes": r.part_bytes, "state": "incomplete" if failed else "complete", "failed": failed,
+             "signingKeyId": plan.get("signingKeyId"), "components": [{"name": e["name"], "adapter": e["adapter"], "bytes": e["bytes"]} for e in entries],
+             "files": sorted(files, key=lambda f: f["name"])}
+    data = (json.dumps(index, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    r.store.put_bytes("PACKAGE.json", data)
+    # OpsX signs exactly these bytes, so they travel back as they are.
+    return {"raw": data.decode("utf-8"), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+# ---- Restoring onto this server (driven by OpsX; the standalone tool does the work) ------------------------------------
+
+def run_restore(job, conf):
+    global DEADLINE, SIZE_DEADLINE
+    DEADLINE = SIZE_DEADLINE = float("inf")
+    lock = open(jdir(job, "run.lock"), "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    plan = read_json(jdir(job, "plan.json"))
+    src = plan["source"]
+    pkg = jdir(job, "package")
+    try:
+        os.makedirs(pkg, mode=0o700, exist_ok=True)
+        if src["kind"] == "folder":
+            pkg = os.path.join(src["path"], plan["package"])
+        else:
+            fetch_package(job, src, pkg)
+        with open(os.path.join(pkg, "PACKAGE.json"), "rb") as f:
+            payload = f.read()
+        sigp = os.path.join(pkg, "PACKAGE.json.sig")
+        if not os.path.exists(sigp) or not verify_signature(conf, payload, open(sigp).read().strip(), jdir(job)):
+            raise OSError("the package's signature doesn't match OpsX's key: not restored")
+        keys = key_files(conf)
+        if not keys:
+            raise OSError("no recovery key in %s" % (conf.get("KEYS_DIR") or KEYS_DIR_DEFAULT))
+        # The restore tool comes from the package itself, and only if the signed index vouches for its exact bytes.
+        tool = os.path.join(pkg, "restore", "opsx-restore")
+        entry = next((f for f in (json.loads(payload.decode("utf-8")).get("files") or []) if f.get("name") == "restore/opsx-restore"), None)
+        if not entry or not os.path.isfile(tool) or hash_file(tool) != entry.get("sha256"):
+            raise OSError("the package has no restore tool its signed index vouches for")
+        argv = [sys.executable, "-I", tool, "apply", pkg, "--yes"]
+        for k in keys:
+            argv += ["-i", k]
+        for opt, flag in (("moveAside", "--move-aside"), ("start", "--start"), ("pull", "--pull")):
+            if plan.get(opt):
+                argv.append(flag)
+        if plan.get("only"):
+            argv += ["--only", ",".join(plan["only"])]
+        set_state(job, component="restoring")
+        env = dict(RUN_ENV, OPSX_RESTORE_WORK=jdir(job, "work"))
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd="/")
+        work = jdir(job, "work")
+        rep = None
+        for base, _, fs in os.walk(work):
+            if "report.json" in fs:
+                rep = read_json(os.path.join(base, "report.json"))
+        log = p.stdout.decode("utf-8", "replace")
+        set_state(job, state="done" if rep else "failed", report=rep, log=log[-4000:], component=None,
+                  error=None if rep else "opsx-restore stopped: %s" % log.strip()[-400:],
+                  finishedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    except Exception as e:
+        set_state(job, state="failed", error="%s: %s" % (type(e).__name__, str(e)[:400]))
+
+
+def fetch_package(job, src, dst):
+    import urllib.parse
+    st = OpsxStore(src["url"], src["token"], src.get("tlsPin"))
+
+    def get(name, path):
+        c = st._conn()
+        c.request("GET", "%s?name=%s" % (st.base, urllib.parse.quote(name, safe="")), headers={"Authorization": "Bearer " + st.token})
+        r = c.getresponse()
+        if r.status != 200:
+            raise OSError("OpsX didn't send %s: HTTP %d" % (name, r.status))
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "wb") as f:
+            for b in iter(lambda: r.read(1 << 20), b""):
+                f.write(b)
+        c.close()
+
+    get("PACKAGE.json", os.path.join(dst, "PACKAGE.json"))
+    get("PACKAGE.json.sig", os.path.join(dst, "PACKAGE.json.sig"))
+    idx = read_json(os.path.join(dst, "PACKAGE.json"))
+    files = idx.get("files", [])
+    for i, f in enumerate(files):
+        n = f["name"]
+        if n.startswith("/") or ".." in n.split("/"):
+            raise OSError("unsafe file name in the package: %s" % n)
+        p = os.path.join(dst, n)
+        if not (os.path.exists(p) and os.path.getsize(p) == f["bytes"] and hash_file(p) == f["sha256"]):
+            get(n, p)
+            if hash_file(p) != f["sha256"]:
+                raise OSError("%s arrived damaged (SHA-256 differs)" % n)
+        set_state(job, component="downloading", partsDone=i + 1, partsTotal=len(files))
+
+
+def v_restore_prepare(a, conf):
+    v_prepare(a, conf, kind="restore")
+
+
+VERBS = {"info": v_info, "discover": v_discover, "inventory": v_inventory, "prepare": v_prepare, "start": v_start, "status": v_status,
+         "cancel": v_cancel, "cleanup": v_cleanup, "seal": v_seal, "restore_prepare": v_restore_prepare, "restore_start": v_start}
+INTERNAL = ("_run", "_restore")  # started by `start` itself, never reachable through the wrapper
 
 
 def main():
     if len(sys.argv) != 3:
         fail("usage: recover.py <verb> <base64url-json>", "refused")
     verb, arg = sys.argv[1], sys.argv[2]
-    if verb in LATER:
-        fail("'%s' isn't available in agent %s; exports arrive with the next agent version" % (verb, VERSION), "refused")
-    if verb not in VERBS:
+    if verb not in VERBS and verb not in INTERNAL:
         fail("unknown request", "refused")
     try:
         a = json.loads(base64.urlsafe_b64decode(arg + "=" * (-len(arg) % 4)).decode("utf-8"))
@@ -1024,6 +1943,13 @@ def main():
     if not isinstance(a, dict):
         fail("the argument must be a JSON object", "refused")
     conf = read_conf()
+    if verb in INTERNAL:
+        job = job_id(a)
+        if verb == "_run":
+            run_export(job, int(a.get("phase") or 1), conf)
+        else:
+            run_restore(job, conf)
+        return
     try:
         VERBS[verb](a, conf)
     except SystemExit:

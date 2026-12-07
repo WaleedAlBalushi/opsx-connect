@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -49,13 +50,18 @@ STACK = "OpsX-Connect-" + TAG
 REPORT = "/opsx/connect/" + TAG
 SSM_POLICY = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 
+# The recovery agent learns OpsX's plan-signing key and where it may send packages (exports run only signed plans).
+REC_ARGS = (["--signing-key", P["sign"]] if re.match(r"^[A-Za-z0-9+/=]{40,200}$", P.get("sign") or "") else []) + [
+    x for s in P.get("stores", []) if re.match(r"^(folder:/[A-Za-z0-9_./@+-]{1,200}|https?://[A-Za-z0-9.\-:\[\]]{1,200})$", s) for x in ("--store", s)]
+
 # Each installer: its files, how it's run (inside a folder holding them, as root), and what proves it's there.
 GROUPS = ['G=""', 'for g in adm splunk; do getent group "$g" >/dev/null && G="$G --group $g"; done']
 LINKER = "install -d -m 0755 /usr/local/lib/opsx && install -m 0755 splunklink.py /usr/local/lib/opsx/splunklink.py"
 SPLUNK_FILES = {"opsx-splunkctl": "opsx-splunkctl", "opsx-splunkconf": "opsx-splunkconf", "splunkconf.py": "splunkconf.py", "install.sh": "splunk-install.sh", "splunklink.py": "splunklink.py"}
 BUNDLES = {
     "OpsX-Install-Files": ({"opsx-fsread": "opsx-fsread", "fsread.py": "fsread.py", "install.sh": "files-install.sh"}, GROUPS + ["bash ./install.sh $G"], "/usr/local/bin/opsx-fsread"),
-    "OpsX-Install-Recovery": ({"opsx-recover": "opsx-recover", "recover.py": "recover.py", "install.sh": "recovery-install.sh"}, ["bash ./install.sh"], "/usr/local/bin/opsx-recover"),
+    "OpsX-Install-Recovery": ({"opsx-recover": "opsx-recover", "recover.py": "recover.py", "install.sh": "recovery-install.sh",
+                               "README-RESTORE.md": "README-RESTORE.md"}, ["bash ./install.sh " + " ".join(map(shlex.quote, REC_ARGS))], "/usr/local/bin/opsx-recover"),
     "OpsX-Install-Splunk": (SPLUNK_FILES, [LINKER, "bash ./install.sh --config"], "/usr/local/bin/opsx-splunkconf"),
     "OpsX-Install-SplunkChange": (dict(SPLUNK_FILES, **{"opsx-splunkconf-apply": "opsx-splunkconf-apply"}), [LINKER, "bash ./install.sh --config --apply"], "/usr/local/bin/opsx-splunkconf-apply"),
 }
@@ -107,7 +113,8 @@ def sha(data):
 def installer_document(name):
     """Fixed content, two allowed words: `check` says what is there, `install` is safe to repeat. OpsX can't change it."""
     files, run, present = BUNDLES[name]
-    version = sha("\n".join("%s:%s" % (n, sha(agent(f))) for n, f in files.items()).encode())[:16]
+    # The run line is part of the version: new signing key or stores install again.
+    version = sha(("\n".join("%s:%s" % (n, sha(agent(f))) for n, f in files.items()) + "\n" + "\n".join(run)).encode())[:16]
     mark = "/etc/opsx/installed-" + name.lower()
     lines = [
         "#!/bin/bash", "set -euo pipefail", "umask 077", "set -- {{ commandLine }}",
@@ -577,7 +584,7 @@ def connect_server():
     env = ask_environment()
     control = splunk and ask(CONTROL, True)
     key = [] if via_aws else ["--ssh-key", P["ssh"]]
-    for name, extra in (("OpsX-Install-Recovery", key), ("OpsX-Install-Files", key)) + ((("OpsX-Install-Splunk", [] if via_aws else ["--config-ssh-key", P["ssh"]]),) if splunk else ()):
+    for name, extra in (("OpsX-Install-Recovery", key + REC_ARGS), ("OpsX-Install-Files", key)) + ((("OpsX-Install-Splunk", [] if via_aws else ["--config-ssh-key", P["ssh"]]),) if splunk else ()):
         files = BUNDLES[name][0]
         with tempfile.TemporaryDirectory() as d:
             for n, f in files.items():

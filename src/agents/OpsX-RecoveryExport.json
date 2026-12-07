@@ -1,11 +1,11 @@
 {
   "schemaVersion": "2.2",
-  "description": "OpsX: recovery agent (ADR-0016). Runs /usr/local/bin/opsx-recover with one of info, discover, inventory, prepare, start, status, cancel, cleanup and one base64url argument, or uname -s. Returns metadata and status only, never file content. Nothing else.",
+  "description": "OpsX: recovery agent (ADR-0016). Runs /usr/local/bin/opsx-recover with one of info, discover, inventory, prepare, start, status, cancel, cleanup, seal, restore_prepare, restore_start and one base64url argument, or uname -s. Exports run only plans signed by OpsX; the answer is metadata and status only, never file content.",
   "parameters": {
     "commandLine": {
       "type": "String",
       "description": "One request word and one base64url argument, single-quoted by OpsX. The program caps the argument at 6,000 characters (AWS's regex engine allows repeat counts up to 1,000 only).",
-      "allowedPattern": "^'(info|discover|inventory|prepare|start|status|cancel|cleanup)' '[A-Za-z0-9_-]+'$|^'uname' '-s'$"
+      "allowedPattern": "^'(info|discover|inventory|prepare|start|status|cancel|cleanup|seal|restore_prepare|restore_start)' '[A-Za-z0-9_-]+'$|^'uname' '-s'$"
     }
   },
   "mainSteps": [
@@ -14,7 +14,9 @@
       "name": "opsxRecover",
       "inputs": {
         "timeoutSeconds": "300",
-        "runCommand": ["/usr/local/bin/opsx-recover {{ commandLine }}"]
+        "runCommand": [
+          "/usr/local/bin/opsx-recover {{ commandLine }}"
+        ]
       }
     }
   ]
