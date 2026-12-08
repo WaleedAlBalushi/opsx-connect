@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """OpsX connection script (ADR-0021). One script for every environment: it looks where it runs and does what fits there.
 
-In AWS CloudShell it connects the account and the servers you choose; on a Linux server it connects that server.
+In AWS CloudShell it connects the account, the servers you choose and the S3 bucket for application backups; on a Linux
+server it connects that server.
 It shows everything it will change and asks first. Run again where OpsX is connected already, it updates and repairs:
 it compares what is there with this OpsX version, shows only what differs, asks once, and checks again afterwards.
 Answers given before stay; nothing that works is replaced (SSH keys, Splunk tokens, roles).
@@ -263,24 +264,29 @@ def pause(seconds):
     time.sleep(seconds if P.get("poll", 2) else 0)
 
 
+def cfn_deploy(stack, region, path, params, tag):
+    """Creates or updates a stack. A principal made seconds ago isn't known everywhere yet; AWS then rolls back, so it cleans up and tries again."""
+    for n in range(4):
+        try:
+            return aws(["cloudformation", "deploy", "--stack-name", stack, "--template-file", path, "--capabilities", "CAPABILITY_NAMED_IAM", "--no-fail-on-empty-changeset", "--tags", tag,
+                        "--parameter-overrides"] + params, region)
+        except Stop:
+            status = [s.get("StackStatus") for s in (aws(["cloudformation", "describe-stacks", "--stack-name", stack], region, allow="does not exist") or {}).get("Stacks", [])]
+            if n == 3 or (status and status[0] != "ROLLBACK_COMPLETE"):
+                raise
+            say("AWS doesn't know OpsX's role everywhere yet; trying again in 15 seconds…")
+            if status:  # a first creation that rolled back holds nothing and blocks the next try
+                aws(["cloudformation", "delete-stack", "--stack-name", stack], region)
+                aws(["cloudformation", "wait", "stack-delete-complete", "--stack-name", stack], region)
+            pause(15)
+
+
 def deploy_stack(region, principal, **on):
-    """Creates or updates the roles. A principal made seconds ago isn't known everywhere yet; AWS then rolls back, so it cleans up and tries again."""
+    """Creates or updates OpsX's roles in this account."""
     with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
         json.dump(template(), f)
         f.flush()
-        for n in range(4):
-            try:
-                return aws(["cloudformation", "deploy", "--stack-name", STACK, "--template-file", f.name, "--capabilities", "CAPABILITY_NAMED_IAM", "--no-fail-on-empty-changeset", "--tags", "opsx:instance=" + TAG,
-                            "--parameter-overrides", "Principal=" + principal] + [k + "=" + ("yes" if v else "no") for k, v in sorted(on.items())], region)
-            except Stop:
-                status = [s.get("StackStatus") for s in (aws(["cloudformation", "describe-stacks", "--stack-name", STACK], region, allow="does not exist") or {}).get("Stacks", [])]
-                if n == 3 or (status and status[0] != "ROLLBACK_COMPLETE"):
-                    raise
-                say("AWS doesn't know OpsX's role everywhere yet; trying again in 15 seconds…")
-                if status:  # a first creation that rolled back holds nothing and blocks the next try
-                    aws(["cloudformation", "delete-stack", "--stack-name", STACK], region)
-                    aws(["cloudformation", "wait", "stack-delete-complete", "--stack-name", STACK], region)
-                pause(15)
+        return cfn_deploy(STACK, region, f.name, ["Principal=" + principal] + [k + "=" + ("yes" if v else "no") for k, v in sorted(on.items())], "opsx:instance=" + TAG)
 
 
 def attach_profile(i, name):
@@ -430,6 +436,140 @@ def open_port(host, i, port=8089, decided=None):
         say("  allowed")
 
 
+# ---- Backup storage on S3 (ADR-0016 amendment 4) ------------------------------------------------------------------------
+# One bucket of this account holds every application's Restic repository. Stack OpsX-Backup-Storage (in the bucket's
+# Region) makes three roles OpsX's own role may use, that right on OpsX's role, and the bucket policy; two lifecycle rules
+# are added next to the bucket's own. OpsX then tests the roles, customer isolation and Restic by itself.
+
+BACKUP_STACK = "OpsX-Backup-Storage"
+BACKUP_RULES = [
+    {"ID": "opsx-exports-expire", "Status": "Enabled", "Filter": {"Prefix": "exports/"}, "Expiration": {"Days": 7}},
+    {"ID": "opsx-abort-unfinished-uploads", "Status": "Enabled", "Filter": {"Prefix": ""}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}},
+]
+PROBE = "probe/connect-deletion-check.txt"
+STORAGE_ROLES = ("roles OpsXBackupWriter (a server's backups: its own folder, no deleting), OpsXBackupReader (retrieval: read only) and "
+                 "OpsXBackupMaintainer (OpsX's upkeep), OpsX's right to use them, a bucket policy (HTTPS only; only OpsXBackupMaintainer deletes backup data)")
+
+
+def backup_template_path():
+    return str(HERE / "agents" / "backup-storage.yaml")
+
+
+def buckets(account):
+    """This account's S3 buckets with their Regions."""
+    names = [b["Name"] for b in (aws(["s3api", "list-buckets"]) or {}).get("Buckets", [])][:60]
+
+    def where_is(n):
+        r = aws(["s3api", "get-bucket-location", "--bucket", n, "--expected-bucket-owner", account], allow="AccessDenied|NoSuchBucket|AllAccessDisabled")
+        loc = None if r is None else (r.get("LocationConstraint") or "us-east-1")
+        return None if loc is None else (n, "eu-west-1" if loc == "EU" else loc)
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return [x for x in pool.map(where_is, names) if x]
+
+
+def backup_stack(region):
+    st = (aws(["cloudformation", "describe-stacks", "--stack-name", BACKUP_STACK], region, allow="does not exist") or {}).get("Stacks", [])
+    return st[0] if st else None
+
+
+def choose_bucket(have, change):
+    """The backup bucket: the one OpsX uses or this account's stack names, else asked once. None = no backup storage now."""
+    known = (P.get("storage") or {}).get("bucket")
+    if not known:
+        for r in sorted({r for _, r in have}):
+            st = backup_stack(r)
+            if st:
+                known = {p["ParameterKey"]: p["ParameterValue"] for p in st.get("Parameters", [])}.get("Bucket")
+                break
+    mine = next((b for b in have if b[0] == known), None)
+    if mine and not change:
+        return mine
+    say("\nWhere should OpsX keep application backups? Each server sends its backups straight to this S3 bucket, encrypted by Restic.")
+    for n, (b, r) in enumerate(have, 1):
+        say("  %d) %s (%s)%s" % (n, b, r, "  <- now" if mine and b == mine[0] else ""))
+    while True:
+        x = ask_line("Number (Enter = %s): " % ("keep " + mine[0] if mine else "no backup storage now")).strip()
+        if not x:
+            return mine
+        if x.isdigit() and 1 <= int(x) <= len(have):
+            return have[int(x) - 1]
+        say("Type a number from the list, or Enter.")
+
+
+def storage_plan(a, principal, change):
+    """What the backup bucket still needs: {bucket, region, todo, fine, blocked, stack, rules}. None = no backup storage."""
+    if principal and principal.split(":")[4] != a.account:
+        say("Backup storage: OpsX runs in another AWS account; its bucket is set up there.")
+        return None
+    have = buckets(a.account)
+    if not have:
+        say("Backup storage: this account has no S3 bucket. Create one (Block Public Access on), then run this again to use it.")
+        return None
+    pick_ = choose_bucket(have, change)
+    if not pick_:
+        return None
+    bucket, region = pick_
+    s = {"bucket": bucket, "region": region, "todo": [], "fine": [], "blocked": None, "stack": True, "rules": None}
+    pol = (aws(["s3api", "get-bucket-policy", "--bucket", bucket], allow="NoSuchBucketPolicy") or {}).get("Policy") or ""
+    if pol and "OpsXBackup" not in pol:
+        s["blocked"] = "bucket %s has a bucket policy OpsX didn't make, and OpsX never replaces one. Merge OpsX's statements by hand (--review shows them) or choose another bucket with --change" % bucket
+        s["todo"].append("Backup storage skipped: " + s["blocked"])
+        return s
+    rules = (aws(["s3api", "get-bucket-lifecycle-configuration", "--bucket", bucket], allow="NoSuchLifecycleConfiguration") or {}).get("Rules", [])
+    theirs = [r for r in rules if not str(r.get("ID", "")).startswith("opsx-")]
+    if sorted((r for r in rules if r not in theirs), key=lambda r: r["ID"]) != sorted(BACKUP_RULES, key=lambda r: r["ID"]):
+        s["rules"] = theirs + BACKUP_RULES
+    st = backup_stack(region)
+    if st and principal:
+        params = {p["ParameterKey"]: p["ParameterValue"] for p in st.get("Parameters", [])}
+        body = (aws(["cloudformation", "get-template", "--stack-name", BACKUP_STACK], region) or {}).get("TemplateBody")
+        status = st.get("StackStatus", "")
+        s["stack"] = not (status.endswith("_COMPLETE") and "ROLLBACK" not in status and isinstance(body, str)
+                          and body.strip() == pathlib.Path(backup_template_path()).read_text().strip()
+                          and params == {"Bucket": bucket, "Principal": principal, "PrincipalRoleName": principal.split("/")[-1]})
+    if s["stack"]:
+        s["todo"].append("Backup storage in bucket %s (%s), stack %s %s: %s" % (bucket, region, BACKUP_STACK, "(update)" if st else "(new)", STORAGE_ROLES))
+    if s["rules"] is not None:
+        s["todo"].append("Bucket %s: lifecycle rules exports/ deleted after 7 days, unfinished uploads after 1 day%s" % (bucket, " (its own %d rule(s) kept)" % len(theirs) if theirs else ""))
+    if not s["todo"]:
+        s["fine"].append("backup storage in bucket %s" % bucket)
+    pab = (aws(["s3api", "get-public-access-block", "--bucket", bucket], allow="NoSuchPublicAccessBlockConfiguration") or {}).get("PublicAccessBlockConfiguration", {})
+    if not all(pab.get(k) for k in ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")):
+        say("Note: Block Public Access is not fully on for bucket %s. OpsX leaves it as it is; its storage test will flag it." % bucket)
+    return s
+
+
+def deletion_check(bucket):
+    """Deletion protection, proven with the person's own sign-in: AWS must refuse to delete backup data for anyone but
+    OpsX's upkeep role. The probe object stays; OpsX's storage test removes it."""
+    for n in range(4):  # a new bucket policy takes a few seconds to be in force everywhere
+        aws(["s3api", "put-object", "--bucket", bucket, "--key", PROBE, "--body", "/dev/null"])
+        if aws(["s3api", "delete-object", "--bucket", bucket, "--key", PROBE], allow="AccessDenied") is None:
+            return True, "bucket %s is ready: AWS refused to delete backup data with your own sign-in, as it should. OpsX now tests roles, customer isolation and Restic by itself." % bucket
+        pause(5)
+    return False, "AWS let your own sign-in delete %s, so the bucket policy isn't in force. Run this again; if it repeats, look at stack %s." % (PROBE, BACKUP_STACK)
+
+
+def apply_storage(a, s, principal):
+    """Applies the backup storage plan, proves deletion protection, and tells OpsX the bucket (it registers and tests it)."""
+    b, r = s["bucket"], s["region"]
+    if s["blocked"]:
+        a.state["storage"] = {"b": b, "r": r, "s": "failed", "d": s["blocked"][:200]}
+        return
+    if not s["todo"] and (P.get("storage") or {}).get("bucket") == b:
+        a.state["storage"] = {"b": b, "r": r, "s": "ok", "d": "unchanged"}
+        return
+    if s["stack"]:
+        say("Backup storage: stack %s in %s…" % (BACKUP_STACK, r))
+        cfn_deploy(BACKUP_STACK, r, backup_template_path(), ["Bucket=" + b, "Principal=" + principal, "PrincipalRoleName=" + principal.split("/")[-1]], "opsx:part=backup-storage")
+    if s["rules"] is not None:
+        aws(["s3api", "put-bucket-lifecycle-configuration", "--bucket", b, "--lifecycle-configuration", json.dumps({"Rules": s["rules"]})])
+    ok, detail = deletion_check(b)
+    a.state["storage"] = {"b": b, "r": r, "s": "ok" if ok else "failed", "d": detail[:200]}
+    a.report(msg="Backup storage: " + detail)
+
+
 def connect_aws():
     a = Aws()
     try:
@@ -471,6 +611,7 @@ def connect_account(a):
     home = (host or {}).get("region") or (chosen or [{}])[0].get("region") or os.environ.get("AWS_REGION") or "us-east-1"
     regions = list(dict.fromkeys([home] + [i["region"] for i in found]))[:10]
     a.state["regions"] = regions
+    storage = storage_plan(a, principal, "--change" in sys.argv)
 
     fixes, plan = ssm_fixes(chosen, host, principal)
     docs = documents(a.state["control"], a.state["change"])
@@ -484,7 +625,7 @@ def connect_account(a):
     uploads = [i for i in chosen if i["state"] == "running" and upload_need(host, i) == "open"]
     if uploads:
         say("  - let %s send backup packages to OpsX: TCP %d on the OpsX server, from their security groups only (upload-only port)" % (", ".join(i["name"] or i["id"] for i in uploads), P["upload"]))
-    for x in plan:
+    for x in plan + (storage["todo"] if storage else []):
         say("  - " + x)
     if not ask("Continue?"):
         raise Stop("Nothing was changed.")
@@ -516,6 +657,8 @@ def connect_account(a):
         for i in uploads:
             open_upload(host, i)
         serve(a, chosen, fixes, host)
+    if storage:
+        apply_storage(a, storage, principal)
     a.report("done", "Done. Go back to OpsX: it verifies everything by itself.")
 
 
@@ -696,6 +839,10 @@ def update_account(a, linux, host, principal, old, home):
         todo.append("%s: may send backup packages to OpsX (TCP %d on the OpsX server, from its security group only)" % (label(i), P["upload"]))
     if reachable and not any(t.startswith(label(i)) for t in todo for i in reachable):
         fine.append("agents and Splunk on %s" % ", ".join(i["name"] or i["id"] for i in reachable))
+    storage = storage_plan(a, principal, False)
+    if storage:
+        todo += storage["todo"]
+        fine += storage["fine"]
 
     if fine:
         say("Up to date: %s." % ", ".join(fine))
@@ -723,6 +870,8 @@ def update_account(a, linux, host, principal, old, home):
         open_upload(host, i)
     if chosen:
         serve(a, chosen, fixes, host, decide)
+    if storage:
+        apply_storage(a, storage, principal)
     a.report("done", "Done. Go back to OpsX: it checks everything again by itself.")
 
 
@@ -740,6 +889,12 @@ def remove_aws():
             aws(["cloudformation", "delete-stack", "--stack-name", STACK], r)
             aws(["ssm", "delete-parameter", "--name", REPORT], r, allow="ParameterNotFound")
             say("  removing the roles (stack %s in %s)" % (STACK, r))
+        st = backup_stack(r)
+        if st:
+            b = {p["ParameterKey"]: p["ParameterValue"] for p in st.get("Parameters", [])}.get("Bucket", "?")
+            if ask("Also remove the backup storage roles and bucket policy (stack %s in %s)? The backups in bucket %s stay, but nothing protects them from deletion any more." % (BACKUP_STACK, r, b)):
+                aws(["cloudformation", "delete-stack", "--stack-name", BACKUP_STACK], r)
+                say("  removing the backup storage roles (stack %s in %s); bucket %s and its backups are kept" % (BACKUP_STACK, r, b))
     say("Done. Kept on purpose: agents on servers (each has its own --uninstall), the tag opsx-enroll, security group rules, and the roles OpsX-Server-%s and OpsX-Managed-%s if they're attached to servers." % (TAG, TAG))
 
 
@@ -1033,6 +1188,8 @@ def review():
     out = pathlib.Path("opsx-review")
     out.mkdir(exist_ok=True)
     (out / "opsx-iam.json").write_text(json.dumps(template(), indent=1))
+    (out / "opsx-backup-storage.yaml").write_text(pathlib.Path(backup_template_path()).read_text())
+    (out / "opsx-backup-lifecycle.json").write_text(json.dumps({"Rules": BACKUP_RULES}, indent=1))
     for n, c in documents(True, True).items():
         (out / (n + ".json")).write_text(c)
     say("Written to ./opsx-review; this script and the agents are in %s. Nothing was changed." % HERE)
