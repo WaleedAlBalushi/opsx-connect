@@ -2,8 +2,11 @@
 """OpsX connection script (ADR-0021). One script for every environment: it looks where it runs and does what fits there.
 
 In AWS CloudShell it connects the account and the servers you choose; on a Linux server it connects that server.
-It shows everything it will change and asks first. Safe to run again: it looks before it acts.
+It shows everything it will change and asks first. Run again where OpsX is connected already, it updates and repairs:
+it compares what is there with this OpsX version, shows only what differs, asks once, and checks again afterwards.
+Answers given before stay; nothing that works is replaced (SSH keys, Splunk tokens, roles).
 
+  python3 ~/opsx-connect/connect.py --change   ask every question again (more servers, other answers)
   python3 ~/opsx-connect/connect.py --review   what it would create, written to ./opsx-review; changes nothing
   python3 ~/opsx-connect/connect.py --remove   removes the roles and documents it created in this AWS account
 """
@@ -18,6 +21,7 @@ import ipaddress
 import json
 import os
 import pathlib
+import pwd
 import re
 import shlex
 import shutil
@@ -26,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -65,6 +70,18 @@ BUNDLES = {
     "OpsX-Install-Splunk": (SPLUNK_FILES, [LINKER, "bash ./install.sh --config"], "/usr/local/bin/opsx-splunkconf"),
     "OpsX-Install-SplunkChange": (dict(SPLUNK_FILES, **{"opsx-splunkconf-apply": "opsx-splunkconf-apply"}), [LINKER, "bash ./install.sh --config --apply"], "/usr/local/bin/opsx-splunkconf-apply"),
 }
+# Where the installers put each file, byte for byte: what is installed is compared with this bundle.
+INSTALLED = {
+    "OpsX-Install-Recovery": {"opsx-recover": "/usr/local/bin/opsx-recover", "recover.py": "/usr/local/lib/opsx/recover.py", "README-RESTORE.md": "/usr/local/lib/opsx/README-RESTORE.md"},
+    "OpsX-Install-Files": {"opsx-fsread": "/usr/local/bin/opsx-fsread", "fsread.py": "/usr/local/lib/opsx/fsread.py"},
+    "OpsX-Install-Splunk": {"opsx-splunkconf": "/usr/local/bin/opsx-splunkconf", "opsx-splunkctl": "/usr/local/bin/opsx-splunkctl", "splunkconf.py": "/usr/local/lib/opsx/splunkconf.py",
+                            "splunklink.py": "/usr/local/lib/opsx/splunklink.py"},
+}
+LABELS = {"OpsX-Install-Recovery": "Discovery and backup agent", "OpsX-Install-Files": "File reader", "OpsX-Install-Splunk": "Splunk tools", "OpsX-Install-SplunkChange": "Splunk change tools"}
+SSH_USERS = {"OpsX-Install-Recovery": ["opsx-recover"], "OpsX-Install-Files": ["opsx-fsread"], "OpsX-Install-Splunk": ["opsx-splunkconf"]}
+LINK_FILE = "/var/lib/opsx/splunk-link"
+RECOVERY_CONF = "/etc/opsx/recovery.conf"
+ENVS = {"p": "production", "s": "staging", "t": "test", "l": "lab"}
 SPLUNK_CHECK = [
     'S=no; [ -x /opt/splunk/bin/splunk ] && S=yes',
     'systemctl list-unit-files --type=service --no-legend 2>/dev/null | grep -qiE "^splunkd?\\.service" && S=yes',
@@ -110,11 +127,16 @@ def sha(data):
 
 # ---- SSM documents that install OpsX's own agents ----------------------------------------------------------------------
 
+def installer_version(name):
+    """The version an SSM installer reports. The run line is part of it: a new signing key or store installs again."""
+    files, run, _ = BUNDLES[name]
+    return sha(("\n".join("%s:%s" % (n, sha(agent(f))) for n, f in files.items()) + "\n" + "\n".join(run)).encode())[:16]
+
+
 def installer_document(name):
     """Fixed content, two allowed words: `check` says what is there, `install` is safe to repeat. OpsX can't change it."""
     files, run, present = BUNDLES[name]
-    # The run line is part of the version: new signing key or stores install again.
-    version = sha(("\n".join("%s:%s" % (n, sha(agent(f))) for n, f in files.items()) + "\n" + "\n".join(run)).encode())[:16]
+    version = installer_version(name)
     mark = "/etc/opsx/installed-" + name.lower()
     lines = [
         "#!/bin/bash", "set -euo pipefail", "umask 077", "set -- {{ commandLine }}",
@@ -268,6 +290,20 @@ def attach_profile(i, name):
         pause(5)
 
 
+def doc_state(region, name, content):
+    """missing, same, differs (OpsX's own, may be updated) or foreign (someone else's: never touched)."""
+    have = aws(["ssm", "get-document", "--name", name], region, allow="InvalidDocument")
+    if have is None:
+        return "missing"
+    if json.loads(have["Content"]) == json.loads(content):
+        return "same"
+    return "differs" if mine(region, name) else "foreign"
+
+
+def foreign(name, region):
+    return Stop("%s in %s exists with other content and OpsX didn't create it. Compare it with --review, then rename or delete it." % (name, region))
+
+
 def ensure_document(region, name, content):
     """Changes a document only when OpsX created it (tag opsx:instance) or its content is already the same."""
     have = aws(["ssm", "get-document", "--name", name], region, allow="InvalidDocument")
@@ -280,7 +316,7 @@ def ensure_document(region, name, content):
     if json.loads(have["Content"]) == json.loads(content):
         return "already right"
     if not mine(region, name):
-        raise Stop("%s in %s exists with other content and OpsX didn't create it. Compare it with --review, then rename or delete it." % (name, region))
+        raise foreign(name, region)
     with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
         f.write(content)
         f.flush()
@@ -327,14 +363,17 @@ def session_plugin():
     return shutil.which("session-manager-plugin") is not None
 
 
-def link_splunk(a, i, row, plugin):
-    """Splunk was found: the read-only user needs a Splunk admin, who signs in on the server. The answer stays there, encrypted for OpsX."""
+def link_splunk(a, i, row, plugin, decided=None):
+    """Splunk was found: the read-only user needs a Splunk admin, who signs in on the server. The answer stays there, encrypted for OpsX.
+    `decided`: an update already knows whether a sign-in is needed (True) or the one OpsX holds works (False)."""
+    if decided is False:
+        return None
     ok, out, err = send(i, "OpsX-Install-Splunk", "install")
     if not ok:
         why = next((x for x in (err + "\n" + out).splitlines() if "stopped" in x), (err.strip().splitlines() or ["no detail"])[-1])
         row["d"] = why[:120]
         return a.report(msg="%s: the Splunk tools weren't installed. %s" % (label(i), why[:200]))
-    if "OPSXLINK1." in send(i, "OpsX-Install-Splunk", "check")[1] and not ask("%s was linked before%s. Make a new Splunk token for OpsX?" % (i["name"] or i["id"], "" if i["id"] in P["linked"] else ", but OpsX has no connection for it now"), i["id"] not in P["linked"]):
+    if decided is None and "OPSXLINK1." in send(i, "OpsX-Install-Splunk", "check")[1] and not ask("%s was linked before%s. Make a new Splunk token for OpsX?" % (i["name"] or i["id"], "" if i["id"] in P["linked"] else ", but OpsX has no connection for it now"), i["id"] not in P["linked"]):
         return None
     if not plugin:
         return a.report(msg="%s: OpsX's page shows the one command for the Splunk sign-in." % label(i))
@@ -345,19 +384,25 @@ def link_splunk(a, i, row, plugin):
     return a.report()
 
 
-def open_port(host, i, port=8089):
-    """OpsX reads Splunk over its management port. Opens it for the OpsX server's security group only, when asked."""
+def port_need(host, i, port=8089):
+    """None when OpsX reaches Splunk's port already (or this isn't for here), "other" for another network, "open" when a rule is missing."""
     if not host or host["id"] == i["id"] or not host["ip"] or not i["sgs"]:
-        return
+        return None
     for g in aws(["ec2", "describe-security-groups", "--group-ids"] + i["sgs"], i["region"])["SecurityGroups"]:
         for p in g["IpPermissions"]:
             if p["IpProtocol"] not in ("tcp", "-1") or (p["IpProtocol"] == "tcp" and not p["FromPort"] <= port <= p["ToPort"]):
                 continue
             if any(x["GroupId"] in host["sgs"] for x in p.get("UserIdGroupPairs", [])) or any(ipaddress.ip_address(host["ip"]) in ipaddress.ip_network(x["CidrIp"]) for x in p.get("IpRanges", [])):
-                return
-    if host["vpc"] != i["vpc"] or host["region"] != i["region"] or not host["sgs"]:
+                return None
+    return "other" if host["vpc"] != i["vpc"] or host["region"] != i["region"] or not host["sgs"] else "open"
+
+
+def open_port(host, i, port=8089, decided=None):
+    """OpsX reads Splunk over its management port. Opens it for the OpsX server's security group only, when asked (or already approved)."""
+    need = port_need(host, i, port)
+    if need == "other":
         return say("%s is in another network than OpsX. Allow TCP %d from the OpsX server's private address there." % (label(i), port))
-    if ask("Allow TCP %d to %s from the OpsX server's security group only (%s)?" % (port, i["name"] or i["id"], host["sgs"][0])):
+    if need == "open" and (decided or (decided is None and ask("Allow TCP %d to %s from the OpsX server's security group only (%s)?" % (port, i["name"] or i["id"], host["sgs"][0])))):
         aws(["ec2", "authorize-security-group-ingress", "--group-id", i["sgs"][0], "--ip-permissions",
              json.dumps([{"IpProtocol": "tcp", "FromPort": port, "ToPort": port, "UserIdGroupPairs": [{"GroupId": host["sgs"][0], "Description": "OpsX reads Splunk"}]}])], i["region"], allow="InvalidPermission.Duplicate")
         say("  allowed")
@@ -387,7 +432,11 @@ def connect_account(a):
             raise Stop("OpsX has no AWS identity yet. Run this first in the AWS account where the OpsX server runs.")
         say("\nOn which server does OpsX itself run?")
         host = pick("Number: ", linux, many=False)[0]
-    old = {p["ParameterKey"]: p["ParameterValue"] for s in (aws(["cloudformation", "describe-stacks", "--stack-name", STACK], (host or {}).get("region") or os.environ.get("AWS_REGION") or "us-east-1", allow="does not exist") or {}).get("Stacks", []) for p in s.get("Parameters", [])}
+    stack_region = (host or {}).get("region") or os.environ.get("AWS_REGION") or "us-east-1"
+    old = {p["ParameterKey"]: p["ParameterValue"] for s in (aws(["cloudformation", "describe-stacks", "--stack-name", STACK], stack_region, allow="does not exist") or {}).get("Stacks", []) for p in s.get("Parameters", [])}
+    # Connected before: update and repair, without asking what was answered then.
+    if old and principal and "--change" not in sys.argv:
+        return update_account(a, linux, host, principal, old, stack_region)
 
     chosen = []
     if linux:
@@ -401,21 +450,7 @@ def connect_account(a):
     regions = list(dict.fromkeys([home] + [i["region"] for i in found]))[:10]
     a.state["regions"] = regions
 
-    # What each chosen server still needs for AWS Systems Manager (no port is opened for it).
-    up = {r: online(r) for r in {i["region"] for i in chosen}}
-    fixes, plan = [], []
-    for i in chosen:
-        if i["id"] in up[i["region"]]:
-            continue
-        if i["state"] != "running":
-            plan.append("%s is stopped: start it and run this again" % label(i))
-        elif not i["profile"] and not (host and i["id"] == host["id"] and not principal):
-            fixes.append((i, None))
-            plan.append("Attach a role to %s with AWS's policy AmazonSSMManagedInstanceCore (role OpsX-Managed-%s)" % (label(i), TAG))
-        else:
-            role = role_of(i["profile"])["RoleName"] if i["profile"] else "OpsX-Server-" + TAG
-            fixes.append((i, role))
-            plan.append("Add AWS's policy AmazonSSMManagedInstanceCore to the role %s of %s" % (role, label(i)))
+    fixes, plan = ssm_fixes(chosen, host, principal)
     docs = documents(a.state["control"], a.state["change"])
     say("\nThis will create or update in account %s:" % a.account)
     if not principal:
@@ -453,48 +488,210 @@ def connect_account(a):
         for r in sorted({i["region"] for i in chosen}):
             for name, content in sorted(docs.items()):
                 say("  %s in %s: %s" % (name, r, ensure_document(r, name, content)))
-        for i in chosen:
-            aws(["ec2", "create-tags", "--resources", i["id"], "--tags", "Key=opsx-enroll,Value=allowed"], i["region"])
-        for i, role in fixes:
-            if role:
-                aws(["iam", "attach-role-policy", "--role-name", role, "--policy-arn", SSM_POLICY])
-            else:
-                ensure_profile("OpsX-Managed-" + TAG, [SSM_POLICY])
-                attach_profile(i, "OpsX-Managed-" + TAG)
-        rows = {i["id"]: {"i": i["id"], "r": i["region"], "n": i["name"][:40], "ip": i["ip"], "s": "waiting", "d": ""} for i in chosen}
-        a.state["servers"] = list(rows.values())
-        waiting = [i for i in chosen if i["state"] == "running"]
-        for i in chosen:
-            if i["state"] != "running":
-                rows[i["id"]].update(s="skipped", d="stopped")
-        if fixes:
-            a.report(msg="Waiting until AWS Systems Manager sees every server (up to 10 minutes after a role change)…")
-        deadline = time.time() + P.get("wait", 600)
-        while waiting:
-            for r in {i["region"] for i in waiting}:
-                seen = online(r)
-                for i in [x for x in waiting if x["region"] == r and x["id"] in seen]:
-                    waiting.remove(i)
-                    rows[i["id"]]["s"] = "ready"
-                    a.report(msg="%s is reachable." % label(i))
-            if waiting and time.time() > deadline:
-                for i in waiting:
-                    rows[i["id"]].update(s="ready", d="not in Systems Manager yet")
-                a.report(msg="Not reachable yet: %s. OpsX goes on with it by itself once AWS sees it; restarting the server makes that quicker." % ", ".join(label(i) for i in waiting))
-                break
-            if waiting:
-                time.sleep(P.get("poll", 2) * 5)
-        plugin = None
-        for i in [x for x in chosen if rows[x["id"]]["s"] == "ready" and x not in waiting]:
-            ok, out, err = send(i, "OpsX-Install-Splunk", "check")
-            if not ok:
-                a.report(msg="%s didn't answer: %s" % (label(i), err.strip()[:200]))
-            elif "splunk=yes" in out:
-                a.report("connecting", "Splunk found on %s." % label(i))
-                plugin = session_plugin() if plugin is None else plugin
-                link_splunk(a, i, rows[i["id"]], plugin)
-                open_port(host, i)
+        serve(a, chosen, fixes, host)
     a.report("done", "Done. Go back to OpsX: it verifies everything by itself.")
+
+
+def ssm_fixes(chosen, host, principal):
+    """What each chosen server still needs for AWS Systems Manager (no port is opened for it): (fixes, what to say)."""
+    up = {r: online(r) for r in {i["region"] for i in chosen}}
+    fixes, plan = [], []
+    for i in chosen:
+        if i["id"] in up[i["region"]]:
+            continue
+        if i["state"] != "running":
+            plan.append("%s is stopped: start it and run this again" % label(i))
+        elif not i["profile"] and not (host and i["id"] == host["id"] and not principal):
+            fixes.append((i, None))
+            plan.append("Attach a role to %s with AWS's policy AmazonSSMManagedInstanceCore (role OpsX-Managed-%s)" % (label(i), TAG))
+        else:
+            role = role_of(i["profile"])["RoleName"] if i["profile"] else "OpsX-Server-" + TAG
+            fixes.append((i, role))
+            plan.append("Add AWS's policy AmazonSSMManagedInstanceCore to the role %s of %s" % (role, label(i)))
+    return fixes, plan
+
+
+def serve(a, chosen, fixes, host, decide=None):
+    """Tags, Systems Manager, then Splunk on each server. `decide` (an update) says per server whether a Splunk sign-in and a
+    port rule are needed, so nothing is asked again; without it each is asked here."""
+    for i in chosen:
+        if i["tags"].get("opsx-enroll") != "allowed":
+            aws(["ec2", "create-tags", "--resources", i["id"], "--tags", "Key=opsx-enroll,Value=allowed"], i["region"])
+    for i, role in fixes:
+        if role:
+            aws(["iam", "attach-role-policy", "--role-name", role, "--policy-arn", SSM_POLICY])
+        else:
+            ensure_profile("OpsX-Managed-" + TAG, [SSM_POLICY])
+            attach_profile(i, "OpsX-Managed-" + TAG)
+    rows = {i["id"]: {"i": i["id"], "r": i["region"], "n": i["name"][:40], "ip": i["ip"], "s": "waiting", "d": ""} for i in chosen}
+    a.state["servers"] = list(rows.values())
+    waiting = [i for i in chosen if i["state"] == "running"]
+    for i in chosen:
+        if i["state"] != "running":
+            rows[i["id"]].update(s="skipped", d="stopped")
+    if fixes:
+        a.report(msg="Waiting until AWS Systems Manager sees every server (up to 10 minutes after a role change)…")
+    deadline = time.time() + P.get("wait", 600)
+    while waiting:
+        for r in {i["region"] for i in waiting}:
+            seen = online(r)
+            for i in [x for x in waiting if x["region"] == r and x["id"] in seen]:
+                waiting.remove(i)
+                rows[i["id"]]["s"] = "ready"
+                a.report(msg="%s is reachable." % label(i))
+        if waiting and time.time() > deadline:
+            for i in waiting:
+                rows[i["id"]].update(s="ready", d="not in Systems Manager yet")
+            a.report(msg="Not reachable yet: %s. OpsX goes on with it by itself once AWS sees it; restarting the server makes that quicker." % ", ".join(label(i) for i in waiting))
+            break
+        if waiting:
+            time.sleep(P.get("poll", 2) * 5)
+    plugin = None
+    for i in [x for x in chosen if rows[x["id"]]["s"] == "ready" and x not in waiting]:
+        ok, out, err = send(i, "OpsX-Install-Splunk", "check")
+        if not ok:
+            a.report(msg="%s didn't answer: %s" % (label(i), err.strip()[:200]))
+        elif "splunk=yes" in out:
+            d = (decide or {}).get(i["id"])
+            a.report("connecting", "Splunk found on %s." % label(i))
+            if d is None or d["link"]:
+                plugin = session_plugin() if plugin is None else plugin
+            link_splunk(a, i, rows[i["id"]], plugin, None if d is None else d["link"])
+            open_port(host, i, decided=None if d is None else d["port"])
+
+
+def stack_state(region, principal, on):
+    """same, differs or missing: the roles' template and answers compared with this OpsX's."""
+    st = (aws(["cloudformation", "describe-stacks", "--stack-name", STACK], region, allow="does not exist") or {}).get("Stacks", [])
+    if not st:
+        return "missing"
+    have = {p["ParameterKey"]: p["ParameterValue"] for p in st[0].get("Parameters", [])}
+    want = dict({k: "yes" if v else "no" for k, v in on.items()}, Principal=principal)
+    body = (aws(["cloudformation", "get-template", "--stack-name", STACK], region) or {}).get("TemplateBody")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            body = None
+    ok = st[0].get("StackStatus", "").endswith("_COMPLETE") and "ROLLBACK" not in st[0].get("StackStatus", "")
+    return "same" if ok and body == template() and all(have.get(k) == v for k, v in want.items()) else "differs"
+
+
+def assume_policy(account, principal):
+    """The right OpsX's own role needs to use its roles here, when it lives in this account (else None)."""
+    if principal.split(":")[4] != account:
+        return None
+    return {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": "arn:aws:iam::%s:role/OpsX-*-%s" % (account, TAG)}]}
+
+
+def agents_on(i, names):
+    """What each OpsX installer reports on a server: {name: have} (None = not installed, "?" = no answer)."""
+    out = {}
+    for n in names:
+        ok, text, _ = send(i, n, "check")
+        m = re.search(r"(?m)^OPSXINSTALL1 \S+ have=(\S+) want=\S+$", text) if ok else None
+        out[n] = (None if m.group(1) == "none" else m.group(1)) if m else "?"
+        if n == "OpsX-Install-Splunk":
+            out["splunk"] = "splunk=yes" in text
+            out["linked"] = "OPSXLINK1." in text
+    return out
+
+
+def update_account(a, linux, host, principal, old, home):
+    """An account OpsX connected before: compare roles, documents, servers, agents and Splunk with this OpsX version,
+    show only what differs, ask once, apply, and let OpsX verify. The earlier answers stay; --change asks them again."""
+    env = (P.get("envs") or {}).get(a.account)
+    say("OpsX knows this account already%s. Comparing it with this OpsX version…" % (" (environment %s)" % env if env else ""))
+    if not env:
+        env = ask_environment()
+    on = {"Cost": old.get("Cost") == "yes", "Control": old.get("Control") == "yes", "Change": old.get("Change") == "yes"}
+    chosen = [i for i in linux if i["tags"].get("opsx-enroll") == "allowed"][:25]
+    others = [i for i in linux if i not in chosen and not (host and i["id"] == host["id"])]
+    regions = list(dict.fromkeys([home] + [i["region"] for i in linux]))[:10]
+    a.state.update(env=env, cost=on["Cost"], control=on["Control"], change=on["Change"], regions=regions)
+    docs = documents(on["Control"], on["Change"])
+    todo, fine = [], []
+
+    stack = stack_state(home, principal, on)
+    (fine.append("IAM roles") if stack == "same" else todo.append("IAM roles (stack %s in %s): %s → update to this OpsX version" % (STACK, home, "missing" if stack == "missing" else "older")))
+    policy = assume_policy(a.account, principal)
+    role = principal.split("/")[-1]
+    policy_todo = False
+    if policy:
+        have = (aws(["iam", "get-role-policy", "--role-name", role, "--policy-name", "OpsXAssume-" + TAG], allow="NoSuchEntity") or {}).get("PolicyDocument")
+        if isinstance(have, str):
+            have = json.loads(urllib.parse.unquote(have))
+        if have == policy:
+            fine.append("OpsX's right to use its roles")
+        else:
+            todo.append("Let OpsX's role %s use its roles here (missing or changed)" % role)
+            policy_todo = True
+    doc_todo = {}
+    for r in sorted({i["region"] for i in chosen}):
+        for n, c in sorted(docs.items()):
+            st = doc_state(r, n, c)
+            if st == "foreign":
+                raise foreign(n, r)
+            if st != "same":
+                doc_todo.setdefault(r, []).append((n, st))
+    if doc_todo:
+        for r, items in sorted(doc_todo.items()):
+            todo.append("SSM documents in %s: %s" % (r, ", ".join("%s (%s)" % (n, "new" if st == "missing" else "newer version") for n, st in items)))
+    elif chosen:
+        fine.append("SSM documents")
+    fixes, plan = ssm_fixes(chosen, host, principal)
+    todo += plan
+
+    # Each reachable server: its agents' versions and its Splunk.
+    up = {r: online(r) for r in {i["region"] for i in chosen}}
+    reachable = [i for i in chosen if i["state"] == "running" and i["id"] in up[i["region"]]]
+    known = {x[0]: x for x in P.get("servers", []) if x and x[0]}
+    names = ["OpsX-Install-Recovery", "OpsX-Install-Files", "OpsX-Install-Splunk"]
+    have_docs = {r: {n for n in names if doc_state(r, n, docs[n]) != "missing"} for r in {i["region"] for i in reachable}}
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        seen = dict(zip([i["id"] for i in reachable], pool.map(lambda i: agents_on(i, [n for n in names if n in have_docs[i["region"]]]), reachable)))
+    decide = {}
+    for i in reachable:
+        got = seen[i["id"]]
+        old_agents = [LABELS[n] for n in names if n in got and got[n] != installer_version(n) and (n != "OpsX-Install-Splunk" or got.get("splunk"))]
+        if old_agents:
+            todo.append("%s: %s not current → OpsX installs this version after the documents above" % (label(i), ", ".join(old_agents)))
+        if got.get("splunk"):
+            ok = bool(known.get(i["id"]) and known[i["id"]][3] & 2)
+            d = {"link": not (got.get("linked") and ok), "port": port_need(host, i) == "open"}
+            decide[i["id"]] = d
+            if d["link"]:
+                todo.append("%s: Splunk %s → sign in once as a Splunk admin (a new read-only token)" % (label(i), "connection fails in OpsX" if got.get("linked") else "isn't linked to OpsX"))
+            if d["port"]:
+                todo.append("%s: allow TCP 8089 from the OpsX server's security group only" % label(i))
+    if reachable and not any(t.startswith(label(i)) for t in todo for i in reachable):
+        fine.append("agents and Splunk on %s" % ", ".join(i["name"] or i["id"] for i in reachable))
+
+    if fine:
+        say("Up to date: %s." % ", ".join(fine))
+    if others:
+        say("Not connected: %d other Linux server(s). To add some, run: python3 ~/opsx-connect/connect.py --change" % len(others))
+    if todo:
+        say("\nTo change in account %s:" % a.account)
+        for t in todo:
+            say("  - " + t)
+        if not ask("Apply these changes?", True):
+            raise Stop("Nothing was changed.")
+    else:
+        say("\nNothing needs changing. OpsX checks the whole connection again now.")
+
+    if stack != "same":
+        deploy_stack(home, principal, **on)
+    if policy_todo:
+        aws(["iam", "put-role-policy", "--role-name", role, "--policy-name", "OpsXAssume-" + TAG, "--policy-document", json.dumps(policy)])
+    a.report_region = home
+    a.report("configuring", "Updating what changed…" if todo else "Checking again…")
+    for r, items in sorted(doc_todo.items()):
+        for n, _ in items:
+            say("  %s in %s: %s" % (n, r, ensure_document(r, n, docs[n])))
+    if chosen:
+        serve(a, chosen, fixes, host, decide)
+    a.report("done", "Done. Go back to OpsX: it checks everything again by itself.")
 
 
 def remove_aws():
@@ -566,6 +763,9 @@ def connect_server():
     via_aws = bool(ec2 and ec2["account"] in P.get("known", []))
     say("Found: %s (%s%s). Splunk Enterprise: %s." % (socket.gethostname(), osname, ", AWS EC2 %s" % ec2["instance"] if ec2 else "", "yes" if splunk else "not found"))
     port = re.search(r"(?m)^port (\d+)", run(["/usr/sbin/sshd", "-T"]))
+    known = known_server(ec2, host_keys())
+    if known and "--change" not in sys.argv:
+        return update_server(known, splunk, via_aws, ec2, osname, port)
     if ec2 and not via_aws:
         say("\nThis is a server in AWS account %s. Paste this same command in AWS CloudShell instead: it connects this account and all its" % ec2["account"])
         say("servers in one run, opens no SSH, opens Splunk's port for OpsX when you say yes, and there is no line to copy back.")
@@ -583,8 +783,19 @@ def connect_server():
         raise Stop("Nothing was changed.")
     env = ask_environment()
     control = splunk and ask(CONTROL, True)
-    key = [] if via_aws else ["--ssh-key", P["ssh"]]
-    for name, extra in (("OpsX-Install-Recovery", key + REC_ARGS), ("OpsX-Install-Files", key)) + ((("OpsX-Install-Splunk", [] if via_aws else ["--config-ssh-key", P["ssh"]]),) if splunk else ()):
+    names = ["OpsX-Install-Recovery", "OpsX-Install-Files"] + (["OpsX-Install-Splunk"] if splunk else [])
+    splunk = install_local(names, via_aws, True, control) and splunk
+    link = sign_in() if splunk else None
+    give_line(osname, port, ec2, {"splunk": link, "hasSplunk": splunk, "control": bool(control and splunk), "env": env})
+
+
+def install_local(names, via_aws, key, control):
+    """Runs OpsX's installers on this server. `key`: put this run's SSH key in place (else the keys there stay as they
+    are). Returns False when only the Splunk tools failed (the rest is needed and stops the script)."""
+    ssh = ["--ssh-key", P["ssh"]] if key and not via_aws else []
+    ok = True
+    for name in names:
+        extra = {"OpsX-Install-Recovery": ssh + REC_ARGS, "OpsX-Install-Files": ssh}.get(name, ["--config-ssh-key", P["ssh"]] if ssh else [])
         files = BUNDLES[name][0]
         with tempfile.TemporaryDirectory() as d:
             for n, f in files.items():
@@ -594,7 +805,7 @@ def connect_server():
                 args += [x for g in ("adm", "splunk") if run(["getent", "group", g]) for x in ("--group", g)]
             if name == "OpsX-Install-Splunk":
                 args.append("--config")
-                if not via_aws:
+                if ssh:
                     args += (["--ssh-key", P["ssh"]] if control else []) + ["--config-forward", run([sys.executable, "-I", d + "/splunklink.py", "port"]).strip() or "8089"]
                 os.makedirs("/usr/local/lib/opsx", 0o755, True)
                 shutil.copy(d + "/splunklink.py", "/usr/local/lib/opsx/splunklink.py")
@@ -603,16 +814,22 @@ def connect_server():
                 say(r.stdout)
                 if name != "OpsX-Install-Splunk":
                     raise Stop("%s wasn't installed; the reason is above." % name)
-                splunk = False
+                ok = False
             else:
-                say("  %s: installed and checked" % name.replace("OpsX-Install-", ""))
-    link = None
-    if splunk:
-        say("\nSplunk: sign in with a Splunk admin. It's used here only and never sent to OpsX.")
-        if subprocess.call([sys.executable, "-I", "/usr/local/lib/opsx/splunklink.py", SESSION, PUB]) == 0:
-            link = pathlib.Path("/var/lib/opsx/splunk-link").read_text().strip()
+                say("  %s: installed and checked" % LABELS[name])
+    return ok
+
+
+def sign_in():
+    say("\nSplunk: sign in with a Splunk admin. It's used here only and never sent to OpsX.")
+    if subprocess.call([sys.executable, "-I", "/usr/local/lib/opsx/splunklink.py", SESSION, PUB]) == 0:
+        return pathlib.Path(LINK_FILE).read_text().strip()
+    return None
+
+
+def give_line(osname, port, ec2, extra):
     ips = run(["hostname", "-I"]).split()[:6]
-    line = code({"kind": "server", "name": socket.gethostname()[:100], "os": osname[:80], "ips": ips, "port": int(port.group(1)) if port else 22, "keys": host_keys(), "ec2": ec2, "splunk": link, "hasSplunk": splunk, "control": bool(control and splunk), "env": env})
+    line = code(dict({"kind": "server", "name": socket.gethostname()[:100], "os": osname[:80], "ips": ips, "port": int(port.group(1)) if port else 22, "keys": host_keys(), "ec2": ec2}, **extra))
     say("\nDone here. Give OpsX this one line: on its page press Ctrl+V, or click Paste the line.\n\n%s\n" % line)
     try:  # OSC 52: terminals that allow it (Windows Terminal, iTerm2, kitty) put the line on your clipboard
         with open("/dev/tty", "w") as tty:
@@ -620,6 +837,136 @@ def connect_server():
         say("Many terminals have copied it already. If Ctrl+V does nothing in OpsX, select the line above and copy it.")
     except OSError:
         pass
+
+
+# ---- A server OpsX connected before: update and repair ------------------------------------------------------------------
+
+def known_server(ec2, keys):
+    """This server as OpsX knows it (the command's `servers`): by its EC2 instance, else by one of its SSH host keys."""
+    fps = {k[7:23] for k in keys}
+    for x in P.get("servers", []):
+        if (ec2 and x[0] == ec2["instance"]) or fps & set(x[1]):
+            return {"env": ENVS.get(x[2], "production"), "control": bool(x[3] & 1), "splunkOk": bool(x[3] & 2), "ssh": bool(x[3] & 4), "splunk": bool(x[3] & 8), "sshKey": x[4] if len(x) > 4 else None}
+    return None
+
+
+def key_fp(blob_b64):
+    return base64.b64encode(hashlib.sha256(base64.b64decode(blob_b64)).digest()).decode()[:16]
+
+
+def authorized_fps(user):
+    """Fingerprints (16 characters) of the keys that may sign in as this user."""
+    try:
+        text = pathlib.Path(pwd.getpwnam(user).pw_dir, ".ssh", "authorized_keys").read_text()
+    except (KeyError, OSError):
+        return set()
+    out = set()
+    for line in text.splitlines():
+        m = re.search(r"(?:^|\s)(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256) ([A-Za-z0-9+/=]+)", line)
+        if m:
+            try:
+                out.add(key_fp(m.group(1)))
+            except ValueError:
+                pass
+    return out
+
+
+def version_of(data):
+    m = re.search(rb'(?m)^VERSION = "([^"]+)"', data)
+    return m.group(1).decode() if m else None
+
+
+def conf_line(path, key):
+    try:
+        return next((l.split("=", 1)[1].strip() for l in pathlib.Path(path).read_text().splitlines() if l.startswith(key + "=")), "")
+    except OSError:
+        return ""
+
+
+def installed_state(name):
+    """missing, outdated (a file differs from this bundle), settings (the recovery agent's signing key or stores) or ok."""
+    files = INSTALLED[name]
+    if not os.path.exists(next(iter(files.values()))):
+        return "missing"
+    for n, path in files.items():
+        try:
+            if sha(pathlib.Path(path).read_bytes()) != sha(agent(BUNDLES[name][0][n])):
+                return "outdated"
+        except OSError:
+            return "outdated"
+    if name == "OpsX-Install-Recovery":
+        stores = set(filter(None, conf_line(RECOVERY_CONF, "STORES").split(",")))
+        want = [REC_ARGS[i + 1] for i, x in enumerate(REC_ARGS) if x == "--store"]
+        if (P.get("sign") and "--signing-key" in REC_ARGS and conf_line(RECOVERY_CONF, "SIGNING_KEY") != P["sign"]) or not set(want) <= stores:
+            return "settings"
+    return "ok"
+
+
+def change_text(name):
+    py = next((n for n in INSTALLED[name] if n.endswith(".py") and n != "splunklink.py"), None)
+    old = new = None
+    if py:
+        try:
+            old = version_of(pathlib.Path(INSTALLED[name][py]).read_bytes())
+        except OSError:
+            pass
+        new = version_of(agent(BUNDLES[name][0][py]))
+    return "%s → %s" % (old, new) if old and new and old != new else "older files → this version"
+
+
+def update_server(known, splunk, via_aws, ec2, osname, port):
+    """This server is connected to OpsX already: compare what is installed with this OpsX's bundle, change only what
+    differs, ask once, apply, and check again. Earlier answers stay (--change asks them again). The SSH key and the Splunk
+    token stay unless they don't work: a new SSH key only when OpsX's key isn't here or a new Splunk sign-in needs it."""
+    control = known["control"] and splunk
+    say("OpsX knows this server already (environment %s%s). Comparing it with this OpsX version…" % (known["env"], ", service control on" if control else ""))
+    names = ["OpsX-Install-Recovery", "OpsX-Install-Files"] + (["OpsX-Install-Splunk"] if splunk else [])
+    users = [u for n in names for u in SSH_USERS[n]] + (["opsx-splunkctl"] if control else [])
+    # OpsX's own check of its Splunk connection decides; a connection made by hand has no link file here and still works.
+    relink = splunk and not known["splunkOk"]
+    have_key = not via_aws and bool(known["sshKey"]) and all(known["sshKey"] in authorized_fps(u) for u in users)
+    new_key = not via_aws and (not have_key or relink)
+    todo, fine = [], []
+    for n in names:
+        st = installed_state(n)
+        if st == "missing":
+            todo.append((n, "%s: not installed → install" % LABELS[n]))
+        elif st == "outdated":
+            todo.append((n, "%s: %s" % (LABELS[n], change_text(n))))
+        elif st == "settings":
+            todo.append((n, "%s: OpsX's signing key or backup stores changed → update its settings" % LABELS[n]))
+        else:
+            fine.append(LABELS[n])
+    if not via_aws:
+        if new_key:
+            todo.append((None, "SSH access for OpsX: %s → this run's key replaces it; OpsX switches to it" % ("a new Splunk sign-in needs it" if have_key else "OpsX's key isn't on this server")))
+        else:
+            fine.append("SSH access (OpsX's key stays)")
+    if splunk and relink:
+        todo.append((None, "Splunk: %s → sign in once as a Splunk admin (a new read-only token)" % ("OpsX's connection to it fails" if known["splunk"] else "not linked to OpsX yet")))
+    elif splunk:
+        fine.append("Splunk sign-in (OpsX's connection works)")
+    if fine:
+        say("Up to date: %s." % ", ".join(fine))
+    if todo:
+        say("\nTo change on this server:")
+        for _, t in todo:
+            say("  - " + t)
+        if not ask("Apply these changes?", True):
+            raise Stop("Nothing was changed.")
+        # A new SSH key goes to every OpsX user here at once: OpsX uses one key per server.
+        run_names = names if new_key else [n for n, _ in todo if n in BUNDLES]
+        splunk = install_local(run_names, via_aws, new_key, control) and splunk
+    else:
+        say("\nNothing needs changing here.")
+    link = sign_in() if splunk and relink else None
+    # Checked again: every agent current, and OpsX's key (old or new) where OpsX signs in.
+    want_fp = key_fp(P["ssh"].split()[1]) if new_key else known["sshKey"]
+    bad = [LABELS[n] for n in names if installed_state(n) != "ok"] + (["SSH access"] if not via_aws and not all(want_fp in authorized_fps(u) for u in users) else [])
+    say("Checked: %s." % ("everything is current" if not bad else "still not right: " + ", ".join(bad)))
+    give_line(osname, port, ec2, {"splunk": link, "hasSplunk": splunk, "control": bool(control), "env": known["env"], "update": True, "sshKept": not via_aws and not new_key})
+    if not todo:
+        say("Pasting it is optional: OpsX then checks the whole connection again.")
 
 
 # ---- Where does it run? --------------------------------------------------------------------------------------------------
