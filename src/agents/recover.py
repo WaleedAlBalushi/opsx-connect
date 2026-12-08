@@ -20,10 +20,11 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MARK = "OPSXRC1 "
 BUDGET = 22000  # characters; SSM keeps 24,000 of stdout
 PAGE_BYTES = 11000  # compressed inventory bytes per "inventory" answer
@@ -1509,6 +1510,53 @@ def popen(argv, user=None, stdin=None):
                             stderr=subprocess.PIPE, preexec_fn=pre, env=env, cwd="/")
 
 
+# Read-back checks while a stream is written (fixed commands, no input from the plan): a tar stream is listed back (its
+# member count), a database dump's table of contents is read, other compressed streams are tested.
+TAR_CHECK = ["bash", "-c", "set -o pipefail; zstd -dcq | tar -tf - | wc -l"]
+ZSTD_CHECK = ["zstd", "-tq"]
+# Reads the whole dump (not only its table of contents) and counts its entries; the script output goes nowhere.
+PG_LIST_CHECK = ["bash", "-c", "set -o pipefail; pg_restore -f - | awk '/^-- Name: /{n++} END{print n+0}'"]
+
+
+def check_tool(check):
+    """The program a check really needs (the bash wrappers need it, not bash)."""
+    return "pg_restore" if check is PG_LIST_CHECK else "zstd"
+
+
+class Broken:
+    """A checker that stopped reading early: the stream itself goes on; the check reports it failed."""
+
+    def __init__(self, p):
+        self.p = p
+
+
+def finish_check(checker, check):
+    if not check:
+        return None
+    if checker is None:
+        return {"ok": None, "detail": "not checked: %s isn't installed here" % check_tool(check)}
+    broken = isinstance(checker, Broken)
+    p = checker.p if broken else checker
+    try:
+        p.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    rc = p.wait()
+    p.out_f.seek(0)
+    p.err_f.seek(0)
+    out = p.out_f.read().decode("utf-8", "replace").strip()
+    err = p.err_f.read().decode("utf-8", "replace").strip()
+    p.out_f.close()
+    p.err_f.close()
+    if check is PG_LIST_CHECK and "unsupported version" in err:
+        return {"ok": None, "detail": "not checked: this server's pg_restore is older than the database that made the dump"}
+    ok = rc == 0 and not broken
+    res = {"ok": ok, "detail": "" if ok else (err[-200:] or "the check stopped reading early")}
+    if ok and check in (TAR_CHECK, PG_LIST_CHECK):
+        res["members" if check is TAR_CHECK else "tocEntries"] = int(out.splitlines()[-1]) if out and out.splitlines()[-1].isdigit() else 0
+    return res
+
+
 class Runner:
     def __init__(self, job, plan, conf):
         self.job, self.plan, self.conf = job, plan, conf
@@ -1550,13 +1598,21 @@ class Runner:
         set_state(self.job, component=comp, stream=stream, bytesIn=self.bytes_in, partsDone=parts,
                   rate=int(self.bytes_in / max(1.0, time.time() - self.t0)))
 
-    def stream(self, comp, sname, src_procs, compression, meta=None):
-        """Reads the last process's stdout, cuts it into parts, encrypts each with age, stores it. Returns the stream entry."""
+    def stream(self, comp, sname, src_procs, compression, meta=None, check=None):
+        """Reads the last process's stdout, cuts it into parts, encrypts each with age, stores it. Returns the stream entry.
+        `check` (a fixed command) reads the same plaintext as it passes, so the stream is proven readable before it is
+        encrypted: a tar listing (member count), pg_restore --list (database table of contents) or zstd -t."""
         key = "%s/%s" % (comp, sname)
         prev = self.done["streams"].get(key)
         if prev and prev.get("complete"):
             return prev
         src = src_procs[-1].stdout
+        checker = None
+        if check and shutil.which(check_tool(check), path=RUN_ENV["PATH"]):
+            # Output to files, not pipes: a full pipe would stop the checker reading and stall the stream.
+            out_f, err_f = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+            checker = subprocess.Popen(check, stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, env=RUN_ENV)
+            checker.out_f, checker.err_f = out_f, err_f
         h = hashlib.sha256()
         parts, total, idx = [], 0, 0
         while True:
@@ -1576,6 +1632,11 @@ class Runner:
                     break
                 h.update(b)
                 enc.stdin.write(b)
+                if checker:
+                    try:
+                        checker.stdin.write(b)
+                    except BrokenPipeError:
+                        checker = Broken(checker)
                 n += len(b)
                 self.bytes_in += len(b)
                 self.throttle(len(b))
@@ -1610,6 +1671,7 @@ class Runner:
             elif rc != 0:
                 raise OSError("%s failed (exit %s): %s" % (prog, rc, err))
         entry["warnings"] = warn
+        entry["check"] = finish_check(checker, check)
         self.done["streams"][key] = entry
         write_json(jdir(self.job, "done.json"), self.done)
         return entry
@@ -1636,7 +1698,7 @@ class Runner:
         if newer:
             argv.append("--newer-mtime=@%d" % int(newer))
         argv += ["--"] + rel
-        return self.stream(comp, sname, self.zstd([popen(argv)]), "zstd", {"kind": "tar"})
+        return self.stream(comp, sname, self.zstd([popen(argv)]), "zstd", {"kind": "tar"}, check=TAR_CHECK)
 
 
 def excludes_for(plan, conf, extra=()):
@@ -1680,17 +1742,18 @@ def capture(r, comp, phase):
         if comp.get("container"):
             c = comp["container"]
             user = comp.get("dbUser") or "postgres"
-            add(r.stream(name, "dumpall", r.zstd([popen(["docker", "exec", c, "pg_dumpall", "-U", user])]), "zstd", {"kind": "pg_dumpall", "container": c}))
+            add(r.stream(name, "dumpall", r.zstd([popen(["docker", "exec", c, "pg_dumpall", "-U", user])]), "zstd", {"kind": "pg_dumpall", "container": c}, check=ZSTD_CHECK))
             entry["restore"] = {"container": c, "user": user}
         else:
             pa = ["-p", str(port)] if port else []
-            add(r.stream(name, "globals", r.zstd([popen(["pg_dumpall", "--globals-only"] + pa, user=own)]), "zstd", {"kind": "pg_globals"}))
+            add(r.stream(name, "globals", r.zstd([popen(["pg_dumpall", "--globals-only"] + pa, user=own)]), "zstd", {"kind": "pg_globals"}, check=ZSTD_CHECK))
             dbs = []
             for db in comp.get("databases") or []:
                 rc, n = run(["psql", "-X", "-A", "-t", "-d", db] + pa + ["-c", "select count(*) from information_schema.tables where table_schema not in ('pg_catalog','information_schema')"], 30, as_user=own)
                 dbs.append({"name": db, "tables": int(n.strip()) if rc == 0 and n.strip().isdigit() else None})
-                add(r.stream(name, "db-" + re.sub(r"[^A-Za-z0-9_.-]", "_", db), [popen(["pg_dump", "-Fc", "-d", db] + pa, user=own)], None, {"kind": "pg_dump", "database": db}))
-            entry["restore"] = {"owner": own, "port": port, "version": comp.get("version"), "databases": dbs}
+                add(r.stream(name, "db-" + re.sub(r"[^A-Za-z0-9_.-]", "_", db), [popen(["pg_dump", "-Fc", "-d", db] + pa, user=own)], None, {"kind": "pg_dump", "database": db}, check=PG_LIST_CHECK))
+            rc, v = run(["pg_dump", "--version"], 10)
+            entry["restore"] = {"owner": own, "port": port, "version": comp.get("version"), "databases": dbs, "pgDump": v.strip() if rc == 0 else None}
         entry["consistency"] = "application"
     elif ad == "docker":
         if comp.get("paths"):
@@ -1705,7 +1768,7 @@ def capture(r, comp, phase):
                     add(s)
         for im in comp.get("localImages") or []:
             ref = (im.get("tags") or [im["id"]])[0]
-            add(r.stream(name, "img-" + re.sub(r"[^A-Za-z0-9_.-]", "_", ref)[:60], r.zstd([popen(["docker", "image", "save", ref])]), "zstd", {"kind": "docker_image", "ref": ref}))
+            add(r.stream(name, "img-" + re.sub(r"[^A-Za-z0-9_.-]", "_", ref)[:60], r.zstd([popen(["docker", "image", "save", ref])]), "zstd", {"kind": "docker_image", "ref": ref}, check=ZSTD_CHECK))
         entry["restore"] = {"projects": comp.get("projects") or [], "volumes": [v["name"] for v in comp.get("volumes") or []],
                             "localImages": comp.get("localImages") or [], "registryImages": comp.get("registryImages") or []}
         entry["counts"] = count_entries(comp.get("paths") or [], ex)
@@ -1713,7 +1776,7 @@ def capture(r, comp, phase):
         add(r.tar(name, "deploy", comp["paths"], ex))
         if comp.get("dbContainer"):
             add(r.stream(name, "db-opsx", [popen(["docker", "exec", comp["dbContainer"], "pg_dump", "-U", comp.get("dbUser") or "opsx", "-d", comp.get("dbName") or "opsx", "-Fc"])],
-                         None, {"kind": "pg_dump", "database": comp.get("dbName") or "opsx"}))
+                         None, {"kind": "pg_dump", "database": comp.get("dbName") or "opsx"}, check=PG_LIST_CHECK))
         entry["restore"] = {"deployDir": comp["paths"][0] if comp.get("paths") else None, "envIncluded": bool(comp.get("envIncluded"))}
         entry["consistency"] = "application"
     elif ad == "splunk":
@@ -1729,8 +1792,53 @@ def capture(r, comp, phase):
         rs = dict(comp.get("restore") or {})
         rs.update({"home": comp.get("home"), "owner": comp.get("owner"), "arch": os.uname().machine, "indexes": comp.get("indexes") or [],
                    "hotBucketsExcluded": mode == "live-no-hot"})
+        ver = kv_file(os.path.join(comp.get("home") or "/opt/splunk", "etc", "splunk.version"))
+        rs.update({"version": ver.get("VERSION") or rs.get("version"), "build": ver.get("BUILD"), "platform": ver.get("PLATFORM")})
         entry["restore"] = rs
+    if phase == 1:
+        entry["completeness"] = completeness(entry, comp)
     return entry
+
+
+def completeness(entry, comp):
+    """Was everything this application holds captured, and can each stream be read back? Checked on this server, before
+    encryption; the result travels in the package (and its counts in the plain index)."""
+    checks = []
+    ad = entry["adapter"]
+    for p in entry["paths"]:
+        if ad in ("linux",):
+            continue
+        checks.append({"name": "%s present" % p, "ok": os.path.lexists(p), "detail": "" if os.path.lexists(p) else "missing when the backup ran"})
+    for s in entry["streams"]:
+        c = s.get("check")
+        if c is None:
+            continue
+        detail = c.get("detail") or ("%d archive entries" % c["members"] if "members" in c else "%d table-of-contents entries" % c["tocEntries"] if "tocEntries" in c else "read back")
+        checks.append({"name": "%s readable" % s["name"], "ok": c.get("ok") is not False, "detail": detail if c.get("ok") is not None else c.get("detail")})
+    on_disk = sum((entry.get("counts") or {}).values())
+    in_tar = sum((s.get("check") or {}).get("members", 0) for s in entry["streams"] if s.get("kind") == "tar")
+    if entry.get("counts") and in_tar:
+        # A live tree can change while it is read; the archive also holds each top folder itself.
+        ok = in_tar >= on_disk * 0.99
+        checks.append({"name": "every file captured", "ok": ok, "detail": "%d entries on disk, %d in the archive" % (on_disk, in_tar)})
+    if ad == "splunk":
+        covered = entry["paths"]
+        for i in (comp.get("indexes") or []):
+            hp = i.get("homePath")
+            inside = bool(hp) and any(under(hp, p) for p in covered) and os.path.isdir(hp)
+            warm = len([e for e in os.scandir(hp) if e.is_dir() and e.name.startswith(("db_", "rb_"))]) if inside else None
+            checks.append({"name": "index %s" % i.get("name"), "ok": inside, "detail": "%d warm/cold buckets in its home path" % warm if inside else "its folder %s isn't in the backup" % hp})
+    if ad == "postgresql" and not comp.get("container"):
+        dumped = {(s.get("meta") or {}).get("database") for s in entry["streams"] if s.get("kind") == "pg_dump"}
+        for db in comp.get("databases") or []:
+            checks.append({"name": "database %s dumped" % db, "ok": db in dumped, "detail": "" if db in dumped else "no dump"})
+    if ad == "docker":
+        got = {(s.get("meta") or {}).get("volume") for s in entry["streams"] if s.get("kind") == "docker_volume"}
+        for v in comp.get("volumes") or []:
+            checks.append({"name": "volume %s" % v["name"], "ok": v["name"] in got, "detail": "" if v["name"] in got else "not captured"})
+    if not entry["streams"]:
+        checks.append({"name": "something captured", "ok": False, "detail": "nothing was captured"})
+    return {"ok": all(c["ok"] for c in checks), "checks": checks}
 
 
 def count_entries(paths, ex, limit=2000000):
@@ -1772,6 +1880,7 @@ def run_export(job, phase, conf):
                 old["streams"] += e["streams"]
                 old["consistency"] = e["consistency"]
                 old["restore"] = e["restore"]
+                old["completeness"] = completeness(old, comp)
             else:
                 entries[comp["name"]] = e
             set_state(job, entries=list(entries.values()))
@@ -1788,6 +1897,145 @@ def run_export(job, phase, conf):
         shutil.rmtree(r.staging, ignore_errors=True)
     except Exception as e:  # kept for resume: finished streams are skipped next time
         set_state(job, state="failed", error="%s: %s" % (type(e).__name__, str(e)[:400]))
+
+
+# ---- APPLICATION.md: what the package holds and where it can be used ----------------------------------------------------
+
+COMPAT = {
+    "splunk": [("Another Linux, x86_64", "Yes, with the same Splunk version and build (below)."),
+               ("Windows, x86_64", "Possible, not documented by Splunk as supported: install the same Splunk version on Windows, then copy etc/ and the "
+                                   "index folders; rewrite absolute paths in indexes.conf; apps with Linux scripts or binaries won't run there."),
+               ("Another CPU architecture (e.g. ARM)", "No for Splunk's own binaries; untested for index buckets.")],
+    "postgresql": [("Any OS with PostgreSQL tools of the same or a newer major version", "Yes: pg_dump's custom format doesn't depend on the OS."),
+                   ("An older PostgreSQL major version", "No: pg_restore needs the same or a newer version.")],
+    "docker": [("Any host running Linux containers (Linux, or Docker Desktop with Linux containers)", "Yes: compose files, volumes (tar) and images (docker save)."),
+               ("Windows containers", "No.")],
+    "wazuh": [("Linux with the same Wazuh version installed", "Yes: configuration, rules, agent keys and alert logs."),
+              ("Windows", "No: the Wazuh manager runs on Linux (check Wazuh's current documentation).")],
+    "opsx": [("Linux with Docker", "Yes: the deploy folder and the database dump."), ("Windows", "No: OpsX runs as Linux containers.")],
+    "files": [("Any OS", "Yes, as files. Linux owners, permissions, ACLs and symbolic links don't carry over to Windows."),
+              ("The application inside", "Not verified by OpsX: see the platform-specific items.")],
+    "linux": [("Linux", "Reference only: system settings and users to compare with the new server."), ("Windows", "Not applicable.")],
+}
+READ = {
+    "tar": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d | sudo tar -x -p -C /TARGET",
+            "a tar archive (zstd-compressed): decrypt the parts in order, join them, then `zstd -d` and `tar -xf` (Windows 10+ has tar)"),
+    "docker_volume": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d | sudo tar -x -C <new volume's folder>",
+                      "a tar of the volume's contents (zstd-compressed)"),
+    "docker_image": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d | docker load", "a `docker save` image archive (zstd-compressed)"),
+    "pg_dump": ("for p in {parts}; do age -d -i KEY \"$p\"; done > database.dump && pg_restore --list database.dump",
+                "a PostgreSQL custom-format dump (pg_restore reads it; not compressed again)"),
+    "pg_globals": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d > roles.sql", "SQL for roles and tablespaces (zstd-compressed)"),
+    "pg_dumpall": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d > all.sql", "SQL of every database (zstd-compressed)"),
+}
+WIN = ("$out = [IO.File]::Create(\"stream.bin\")\n"
+       "foreach ($p in Get-ChildItem {glob} | Sort-Object Name) {{ age -d -i KEY -o \"$($p.FullName).dec\" $p.FullName; $i = [IO.File]::OpenRead(\"$($p.FullName).dec\"); $i.CopyTo($out); $i.Close() }}\n"
+       "$out.Close()   # then: zstd -d stream.bin -o stream.tar ; tar -xf stream.tar -C D:\\target   (a pg_dump stream is already stream.bin)")
+
+
+def platform_items(paths, limit=30000, seconds=30):
+    """Files that tie the application to an OS: Linux (ELF) and Windows (MZ) binaries, scripts with a #! line, service
+    units. Read locally (first bytes only) and listed in the encrypted documentation; nothing is sent anywhere."""
+    found = {"linux binaries": [], "windows binaries": [], "scripts": [], "service units": []}
+    n, until = 0, time.time() + seconds
+    for top in paths:
+        for base, ds, fs in os.walk(top):
+            for f in fs:
+                n += 1
+                if n > limit or time.time() > until:
+                    return found, True
+                p = os.path.join(base, f)
+                if f.endswith((".service", ".timer", ".socket")):
+                    found["service units"].append(p)
+                    continue
+                try:
+                    if not os.path.isfile(p) or os.path.islink(p):
+                        continue
+                    with open(p, "rb") as fh:
+                        head = fh.read(64)
+                        pe = False
+                        if head[:2] == b"MZ" and len(head) == 64:  # a real Windows program has a PE header where MZ points
+                            fh.seek(int.from_bytes(head[60:64], "little"))
+                            pe = fh.read(4) == b"PE\0\0"
+                except OSError:
+                    continue
+                if head[:4] == b"\x7fELF":
+                    found["linux binaries"].append(p)
+                elif pe:
+                    found["windows binaries"].append(p)
+                elif head[:2] == b"#!":
+                    found["scripts"].append(p)
+    return found, False
+
+
+def app_doc(manifest):
+    src = manifest["source"]
+    L = ["# %s" % manifest["package"], "",
+         "Made by OpsX on %s from **%s** (%s, %s). Format `opsx-recovery/1`: every part is an age-encrypted file for the recovery keys"
+         " listed in PACKAGE.json. This document is generated from what was captured; nothing in it is guessed." % (
+             manifest["createdAt"], src.get("hostname"), (src.get("os") or {}).get("name"), src.get("arch")), "",
+         "Tools you need anywhere: `age`, `zstd`, `tar` (Linux, macOS and Windows 10+ have them or packages for them). OpsX isn't needed."
+         " In the commands below KEY is your recovery key file (the age identity) and /TARGET is where the files go.", ""]
+    for e in manifest["components"]:
+        r = e.get("restore") or {}
+        L += ["## %s (%s)" % (e["name"], e["adapter"]), ""]
+        L.append("- Support: %s · consistency: %s · size: %d bytes before encryption" % (e.get("support") or "?", e.get("consistency"), e.get("bytes") or 0))
+        if r.get("version"):
+            L.append("- Version: %s%s%s" % (r["version"], " build %s" % r["build"] if r.get("build") else "", " (%s)" % r["platform"] if r.get("platform") else ""))
+        if r.get("pgDump"):
+            L.append("- Dumped with: %s (restore with the same or a newer pg_restore)" % r["pgDump"])
+        if e["adapter"] == "splunk":
+            L.append("- SPLUNK_HOME: %s, owner %s, architecture %s%s" % (r.get("home"), r.get("owner"), r.get("arch"),
+                     "; hot buckets left out (no downtime): the newest events are missing" if r.get("hotBucketsExcluded") else ""))
+            for i in r.get("indexes") or []:
+                L.append("  - index `%s`: %s%s" % (i.get("name"), i.get("homePath"), " · cold %s" % i["coldPath"] if i.get("coldPath") else ""))
+        for db in r.get("databases") or []:
+            L.append("- Database `%s`: %s tables" % (db["name"], db.get("tables") if db.get("tables") is not None else "?"))
+        for v in r.get("volumes") or []:
+            L.append("- Docker volume `%s`" % v)
+        for im in (r.get("localImages") or []):
+            L.append("- Local image %s (saved in the package)" % ", ".join(im.get("tags") or [str(im.get("id"))[:19]]))
+        for im in (r.get("registryImages") or []):
+            L.append("- Registry image %s (not saved: pull %s)" % (", ".join(im.get("tags") or []), ", ".join(im.get("digests") or [])))
+        for p in e.get("paths") or []:
+            L.append("- Path: `%s`" % p)
+        L += ["", "**Contents and how to read them**", ""]
+        for s in e["streams"]:
+            how = READ.get(s["kind"], READ["tar"])
+            glob = "\"parts/%s/%s\".*.age" % (e["name"], s["name"])
+            L.append("- `%s`: %s, %d part(s). Linux: `%s`" % (s["name"], how[1], len(s["parts"]), how[0].format(parts=glob)))
+        if e["streams"]:
+            L += ["", "On Windows (PowerShell), per stream:", "", "```", WIN.format(glob="parts\\%s\\<stream>.*.age" % e["name"]), "```"]
+        c = e.get("completeness") or {}
+        if c.get("checks"):
+            L += ["", "**Completeness** (checked when the backup ran): %s" % ("complete" if c.get("ok") else "NOT complete"), ""]
+            L += ["- %s %s%s" % ("✓" if x["ok"] else "✗", x["name"], ": %s" % x["detail"] if x.get("detail") else "") for x in c["checks"]]
+        if e["adapter"] not in ("postgresql", "linux"):
+            items, partial = platform_items(e.get("paths") or [])
+            if any(items.values()):
+                L += ["", "**Platform-specific items**%s" % (" (scan stopped at its limit: more may exist)" if partial else ""), ""]
+                for k, v in items.items():
+                    if v:
+                        L.append("- %d %s, e.g. %s" % (len(v), k, ", ".join("`%s`" % x for x in v[:8])))
+            if e["adapter"] == "splunk":
+                L.append("- `$SPLUNK_HOME/bin` and `lib` are Splunk's own binaries for %s: on another OS install Splunk first, then copy `etc/` and the index folders." % r.get("arch"))
+        L += ["", "**Compatibility**", "", "| Destination | Can this be used? |", "|---|---|"]
+        L += ["| %s | %s |" % row for row in COMPAT.get(e["adapter"], COMPAT["files"])]
+        if e.get("warnings"):
+            L += ["", "Notes from the backup:"] + ["- %s" % w for w in e["warnings"]]
+        L.append("")
+    sec = manifest.get("secrets") or []
+    if sec:
+        L += ["## Secrets", "", "Left out unless approved for this backup; supply them yourself where needed:", ""]
+        L += ["- `%s` (%s): %s — %s" % (s["path"], s["class"], s.get("why"), "INCLUDED" if s.get("included") else "not included") for s in sec]
+        L.append("")
+    ex = [x for x in manifest.get("exclusions") or [] if not str(x.get("why", "")).startswith("not portable")]
+    if ex:
+        L += ["## Left out on purpose", ""] + ["- `%s`: %s" % (x["path"], x["why"]) for x in ex[:200]] + [""]
+    L += ["## Checking the package without OpsX", "", "`sha256sum` each file against PACKAGE.json, or, when the package holds restore/opsx-restore,"
+          " `python3 restore/opsx-restore verify . --pubkey restore/opsx-signing-key.pem` (better: the key from your recovery kit;"
+          " the signature proves the package came from your OpsX). Then decrypt with your recovery key as shown above.", ""]
+    return "\n".join(L)
 
 
 def finish(r, entries):
@@ -1824,11 +2072,23 @@ def finish(r, entries):
         data = plan["signingKeyPem"].encode()
         r.store.put_bytes("restore/opsx-signing-key.pem", data)
         files.append({"name": "restore/opsx-signing-key.pem", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-    failed = [e["name"] for e in entries if not e["streams"] and e["adapter"] not in ("linux",)]
+    # The engineer's documentation of this package: contents, formats, versions, dependencies, platform-specific items and
+    # compatibility. Encrypted like the data (it names paths and versions).
+    doc = app_doc(manifest).encode("utf-8")
+    tmp = os.path.join(r.staging, "APPLICATION.md.age")
+    p = subprocess.run(argv + ["-o", tmp], input=doc, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
+    if p.returncode != 0:
+        raise OSError("age failed on APPLICATION.md: %s" % p.stderr.decode("utf-8", "replace")[-200:])
+    files.append({"name": "APPLICATION.md.age", "bytes": os.path.getsize(tmp), "sha256": hash_file(tmp)})
+    r.store.put("APPLICATION.md.age", tmp)
+    failed = [e["name"] for e in entries if not (e.get("completeness") or {}).get("ok", bool(e["streams"])) and e["adapter"] != "linux"]
     index = {"format": "opsx-recovery/1", "package": plan["package"], "id": plan["job"], "createdAt": manifest["createdAt"], "server": plan.get("serverName") or facts["hostname"],
              "agentVersion": VERSION, "restoreMinVersion": "1.0.0", "recipients": plan.get("keyFingerprints") or [], "encryption": "age-encryption.org/v1",
              "compression": "zstd", "partBytes": r.part_bytes, "state": "incomplete" if failed else "complete", "failed": failed,
-             "signingKeyId": plan.get("signingKeyId"), "components": [{"name": e["name"], "adapter": e["adapter"], "bytes": e["bytes"]} for e in entries],
+             "signingKeyId": plan.get("signingKeyId"), "application": plan.get("application"),
+             "components": [{"name": e["name"], "adapter": e["adapter"], "bytes": e["bytes"], "version": (e.get("restore") or {}).get("version"),
+                             "complete": (e.get("completeness") or {}).get("ok"), "checks": len((e.get("completeness") or {}).get("checks") or []),
+                             "checksPassed": len([c for c in (e.get("completeness") or {}).get("checks") or [] if c["ok"]])} for e in entries],
              "files": sorted(files, key=lambda f: f["name"])}
     data = (json.dumps(index, indent=1, sort_keys=True) + "\n").encode("utf-8")
     r.store.put_bytes("PACKAGE.json", data)
