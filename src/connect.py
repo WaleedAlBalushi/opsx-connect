@@ -66,14 +66,14 @@ LINKER = "install -d -m 0755 /usr/local/lib/opsx && install -m 0755 splunklink.p
 SPLUNK_FILES = {"opsx-splunkctl": "opsx-splunkctl", "opsx-splunkconf": "opsx-splunkconf", "splunkconf.py": "splunkconf.py", "install.sh": "splunk-install.sh", "splunklink.py": "splunklink.py"}
 BUNDLES = {
     "OpsX-Install-Files": ({"opsx-fsread": "opsx-fsread", "fsread.py": "fsread.py", "install.sh": "files-install.sh"}, GROUPS + ["bash ./install.sh $G"], "/usr/local/bin/opsx-fsread"),
-    "OpsX-Install-Recovery": ({"opsx-recover": "opsx-recover", "recover.py": "recover.py", "install.sh": "recovery-install.sh",
-                               "README-RESTORE.md": "README-RESTORE.md"}, ["bash ./install.sh " + " ".join(map(shlex.quote, REC_ARGS))], "/usr/local/bin/opsx-recover"),
+    "OpsX-Install-Recovery": ({"opsx-recover": "opsx-recover", "recover.py": "recover.py", "install.sh": "recovery-install.sh"},
+                              ["bash ./install.sh " + " ".join(map(shlex.quote, REC_ARGS))], "/usr/local/bin/opsx-recover"),
     "OpsX-Install-Splunk": (SPLUNK_FILES, [LINKER, "bash ./install.sh --config"], "/usr/local/bin/opsx-splunkconf"),
     "OpsX-Install-SplunkChange": (dict(SPLUNK_FILES, **{"opsx-splunkconf-apply": "opsx-splunkconf-apply"}), [LINKER, "bash ./install.sh --config --apply"], "/usr/local/bin/opsx-splunkconf-apply"),
 }
 # Where the installers put each file, byte for byte: what is installed is compared with this bundle.
 INSTALLED = {
-    "OpsX-Install-Recovery": {"opsx-recover": "/usr/local/bin/opsx-recover", "recover.py": "/usr/local/lib/opsx/recover.py", "README-RESTORE.md": "/usr/local/lib/opsx/README-RESTORE.md"},
+    "OpsX-Install-Recovery": {"opsx-recover": "/usr/local/bin/opsx-recover", "recover.py": "/usr/local/lib/opsx/recover.py"},
     "OpsX-Install-Files": {"opsx-fsread": "/usr/local/bin/opsx-fsread", "fsread.py": "/usr/local/lib/opsx/fsread.py"},
     "OpsX-Install-Splunk": {"opsx-splunkconf": "/usr/local/bin/opsx-splunkconf", "opsx-splunkctl": "/usr/local/bin/opsx-splunkctl", "splunkconf.py": "/usr/local/lib/opsx/splunkconf.py",
                             "splunklink.py": "/usr/local/lib/opsx/splunklink.py"},
@@ -403,28 +403,6 @@ def port_need(host, i, port=8089):
     return "other" if host["vpc"] != i["vpc"] or host["region"] != i["region"] or not host["sgs"] else "open"
 
 
-def upload_need(host, i):
-    """Can server i reach OpsX's upload-only port (recovery packages)? None (yes, or not for here), "other" (another
-    network) or "open" (a rule on the OpsX server's security group is missing)."""
-    port = P.get("upload")
-    if not port or not host or host["id"] == i["id"] or not host["sgs"] or not i["sgs"]:
-        return None
-    for g in aws(["ec2", "describe-security-groups", "--group-ids"] + host["sgs"], host["region"])["SecurityGroups"]:
-        for p in g["IpPermissions"]:
-            if p["IpProtocol"] not in ("tcp", "-1") or (p["IpProtocol"] == "tcp" and not p["FromPort"] <= port <= p["ToPort"]):
-                continue
-            if any(x["GroupId"] in i["sgs"] for x in p.get("UserIdGroupPairs", [])) or (i["ip"] and any(ipaddress.ip_address(i["ip"]) in ipaddress.ip_network(x["CidrIp"]) for x in p.get("IpRanges", []))):
-                return None
-    return "other" if host["vpc"] != i["vpc"] or host["region"] != i["region"] else "open"
-
-
-def open_upload(host, i):
-    port = P["upload"]
-    aws(["ec2", "authorize-security-group-ingress", "--group-id", host["sgs"][0], "--ip-permissions",
-         json.dumps([{"IpProtocol": "tcp", "FromPort": port, "ToPort": port, "UserIdGroupPairs": [{"GroupId": i["sgs"][0], "Description": "OpsX: recovery package uploads"}]}])], host["region"], allow="InvalidPermission.Duplicate")
-    say("  %s may send backup packages to OpsX (TCP %d, upload only)" % (label(i), port))
-
-
 def open_port(host, i, port=8089, decided=None):
     """OpsX reads Splunk over its management port. Opens it for the OpsX server's security group only, when asked (or already approved)."""
     need = port_need(host, i, port)
@@ -634,9 +612,6 @@ def connect_account(a):
     if chosen:
         say("  - SSM documents %s" % ", ".join(sorted(docs)))
         say("  - the tag opsx-enroll=allowed on %s" % ", ".join(i["name"] or i["id"] for i in chosen))
-    uploads = [i for i in chosen if i["state"] == "running" and upload_need(host, i) == "open"]
-    if uploads:
-        say("  - let %s send backup packages to OpsX: TCP %d on the OpsX server, from their security groups only (upload-only port)" % (", ".join(i["name"] or i["id"] for i in uploads), P["upload"]))
     for x in plan + (storage["todo"] if storage else []):
         say("  - " + x)
     if not ask("Continue?"):
@@ -666,8 +641,6 @@ def connect_account(a):
         for r in sorted({i["region"] for i in chosen}):
             for name, content in sorted(docs.items()):
                 say("  %s in %s: %s" % (name, r, ensure_document(r, name, content)))
-        for i in uploads:
-            open_upload(host, i)
         serve(a, chosen, fixes, host)
     if storage:
         apply_storage(a, storage, principal)
@@ -846,9 +819,6 @@ def update_account(a, linux, host, principal, old, home):
                 todo.append("%s: Splunk %s → sign in once as a Splunk admin (a new read-only token)" % (label(i), "connection fails in OpsX" if got.get("linked") else "isn't linked to OpsX"))
             if d["port"]:
                 todo.append("%s: allow TCP 8089 from the OpsX server's security group only" % label(i))
-    uploads = [i for i in chosen if i["state"] == "running" and upload_need(host, i) == "open"]
-    for i in uploads:
-        todo.append("%s: may send backup packages to OpsX (TCP %d on the OpsX server, from its security group only)" % (label(i), P["upload"]))
     if reachable and not any(t.startswith(label(i)) for t in todo for i in reachable):
         fine.append("agents and Splunk on %s" % ", ".join(i["name"] or i["id"] for i in reachable))
     storage = storage_plan(a, principal, False)
@@ -878,8 +848,6 @@ def update_account(a, linux, host, principal, old, home):
     for r, items in sorted(doc_todo.items()):
         for n, _ in items:
             say("  %s in %s: %s" % (n, r, ensure_document(r, n, docs[n])))
-    for i in uploads:
-        open_upload(host, i)
     if chosen:
         serve(a, chosen, fixes, host, decide)
     if storage:
@@ -1113,18 +1081,6 @@ def change_text(name):
     return "%s → %s" % (old, new) if old and new and old != new else "older files → this version"
 
 
-def upload_reachable():
-    """None: OpsX has no upload address. Else whether its upload-only port answers from this server (TCP, 3 seconds)."""
-    m = re.match(r"^https?://([A-Za-z0-9.\-]+):(\d+)$", P.get("uploadUrl") or "")
-    if not m:
-        return None
-    try:
-        socket.create_connection((m.group(1), int(m.group(2))), 3).close()
-        return True
-    except OSError:
-        return False
-
-
 def update_server(known, splunk, via_aws, ec2, osname, port):
     """This server is connected to OpsX already: compare what is installed with this OpsX's bundle, change only what
     differs, ask once, apply, and check again. Earlier answers stay (--change asks them again). The SSH key and the Splunk
@@ -1175,9 +1131,6 @@ def update_server(known, splunk, via_aws, ec2, osname, port):
     want_fp = key_fp(P["ssh"].split()[1]) if new_key else known["sshKey"]
     bad = [LABELS[n] for n in names if installed_state(n) != "ok"] + (["SSH access"] if not via_aws and not all(want_fp in authorized_fps(u) for u in users) else [])
     say("Checked: %s." % ("everything is current" if not bad else "still not right: " + ", ".join(bad)))
-    up = upload_reachable()
-    if up is False:
-        say("OpsX's upload address (%s) doesn't answer from here: exports can only be kept on this server. In AWS CloudShell, run the command to allow it." % P.get("uploadUrl"))
     give_line(osname, port, ec2, {"splunk": link, "hasSplunk": splunk, "control": bool(control), "env": known["env"], "update": True, "sshKept": not via_aws and not new_key})
     if not todo:
         say("Pasting it is optional: OpsX then checks the whole connection again.")

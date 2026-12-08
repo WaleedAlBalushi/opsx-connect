@@ -1,10 +1,11 @@
 # OpsX recovery agent helper (ADR-0016). Started by /usr/local/bin/opsx-recover as root, with the system Python in
 # isolated mode:  python3 -I recover.py <verb> <base64url-json>
-# Verbs: info | discover | inventory (read-only) · prepare | start | status | cancel | cleanup | seal (exports) ·
-# restore_prepare | restore_start (restoring a package onto this server).
+# Verbs: info | discover | inventory (read-only) · prepare | start | status | cancel | cleanup | renew (backups to S3).
 # Discovery is READ-ONLY: it lists what is installed and where, measures sizes and reports what it couldn't read.
-# Exports run only a plan signed by OpsX (Ed25519, key in recovery.conf) and send only age-encrypted parts to a store
-# allowed in recovery.conf. No verb ever returns file content to OpsX: names, paths, sizes, hashes and status only.
+# Backups run only a plan signed by OpsX (Ed25519, key in recovery.conf) and go with Restic (encrypted) straight to the
+# S3 bucket recovery.conf allows. Secrets in a plan (the S3 session, the repository password) are encrypted to this
+# server's own key, so they never appear in plain text in the command channel. No verb ever returns file content to
+# OpsX: names, paths, sizes, hashes and status only.
 # Output: one line "OPSXRC1 <base64(zlib(json))>". Exit: 0 answered, 2 refused, 3 not set up, 4 failed.
 # Python 3.6+, standard library only (runs on the servers' own Python, like the file reader).
 import base64
@@ -24,20 +25,18 @@ import tempfile
 import time
 import zlib
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 MARK = "OPSXRC1 "
 BUDGET = 22000  # characters; SSM keeps 24,000 of stdout
 PAGE_BYTES = 11000  # compressed inventory bytes per "inventory" answer
 CONF = "/etc/opsx/recovery.conf"
 STATE = "/var/lib/opsx-recover"
-# Packages kept on this server (OpsX's "Keep on the server"): always an allowed store, root-only, and never captured itself.
-LOCAL_EXPORTS = STATE + "/exports"
 if os.environ.get("OPSX_RECOVER_TEST") == "1":  # local tests only; the wrapper starts Python with an empty environment
     CONF = os.environ.get("OPSX_RECOVER_CONF", CONF)
     STATE = os.environ.get("OPSX_RECOVER_STATE", STATE)
 ALWAYS_DENY = ["/proc", "/sys", "/dev", "/run"]
+# STAGING_MAX and KEYS_DIR are no longer used (package exports and restores were retired); still accepted in older files.
 CONF_KEYS = {"ROOTS", "DENY", "STAGING_MAX", "RATE_LIMIT", "STORES", "SIGNING_KEY", "KEYS_DIR", "S3_ENDPOINT"}
-LIB = os.path.dirname(os.path.abspath(__file__))  # opsx-restore and README-RESTORE.md are installed next to this file
 START = time.time()
 DEADLINE = START + 240  # the wrapper stops everything at 290 s
 SIZE_DEADLINE = START + 210
@@ -946,8 +945,8 @@ def v_info(_a, conf):
     osr = kv_file("/etc/os-release")
     out({"opsx_recover": 1, "version": VERSION, "root": os.geteuid() == 0, "host": socket.gethostname(), "os": osr.get("PRETTY_NAME"),
          "arch": os.uname().machine, "python": "%d.%d.%d" % sys.version_info[:3], "roots": conf["ROOTS"], "deny": conf["DENY"],
-         "lastDiscovery": last, "verbs": sorted(VERBS), "tools": dict({t: bool(shutil.which(t, path=RUN_ENV["PATH"])) for t in ("tar", "age", "zstd", "openssl")}, restic=bool(restic_bin(None))),
-         "exports": bool((conf.get("SIGNING_KEY") or "").strip()), "stores": allowed_stores(conf)})
+         "lastDiscovery": last, "verbs": sorted(VERBS), "tools": dict({t: bool(shutil.which(t, path=RUN_ENV["PATH"])) for t in ("tar", "openssl")}, restic=bool(restic_bin(None))),
+         "exports": bool((conf.get("SIGNING_KEY") or "").strip()), "stores": allowed_stores(conf), "sealKey": agent_public_key()})
 
 
 def summary_of(inv):
@@ -1047,19 +1046,20 @@ def v_inventory(a, _conf):
     out({"page": page, "pages": pages, "sha256": digest, "data": base64.b64encode(blob[page * PAGE_BYTES:(page + 1) * PAGE_BYTES]).decode("ascii")})
 
 
-# ---- Exports and restores (P6.3–P6.5) ----------------------------------------------------------------------------------
+# ---- Backups to S3 (ADR-0016 amendment 4) -------------------------------------------------------------------------------
 # A plan arrives in chunks (prepare), signed by OpsX with its Ed25519 key; the agent checks the signature against
-# SIGNING_KEY in recovery.conf and every path against ROOTS/DENY before it accepts it. `start` runs the plan in the
-# background (_run); `status` reports progress. Each stream (a tar of folders, a database dump, a Docker image) is
-# compressed, cut into parts of partBytes, and each part is a separate age file for the plan's recipients, so a damaged
-# part loses only that part. Only ciphertext touches the disk, and only ciphertext leaves the server.
+# SIGNING_KEY in recovery.conf, every path against ROOTS/DENY and the bucket against STORES before it accepts it. Its
+# secrets (a one-hour S3 session for this application only, and the repository's password) are encrypted to this
+# server's key (RSA-OAEP, agent-key.pem, made here and never sent anywhere). `start` runs the plan in the background
+# (_run); `status` reports progress; `renew` brings a fresh session, signed by OpsX, while a long backup runs. Each
+# stream (a folder's tar, a database dump) goes uncompressed into one Restic snapshot, straight from this server to S3;
+# Restic compresses, deduplicates and encrypts. A stream that finished is never sent again when a job is resumed.
 
 JOBS = os.path.join(STATE, "jobs")
-KEYS_DIR_DEFAULT = "/etc/opsx/recovery-keys"
 ADAPTER_NAMES = ("linux", "files", "postgresql", "docker", "splunk", "opsx", "wazuh")
 LINUX_PATHS = ["/etc/systemd/system", "/etc/cron.d", "/etc/crontab", "/var/spool/cron", "/etc/sysctl.d", "/etc/security/limits.d",
                "/etc/logrotate.d", "/etc/profile.d", "/etc/default"]
-PLAN_TTL = 24 * 3600
+AGENT_KEY = os.path.join(STATE, "agent-key.pem")
 
 
 def job_id(a):
@@ -1139,41 +1139,22 @@ def allowed_stores(conf):
 
 
 def store_allowed(conf, store):
-    allowed = allowed_stores(conf)
-    if store.get("kind") == "folder" and under(os.path.normpath(str(store.get("path") or "")), LOCAL_EXPORTS):
-        return None
-    if store.get("kind") == "s3":
-        # One application's Restic repository in the backup bucket recovery.conf names (STORES s3:<bucket>).
-        # AWS's S3 endpoints only, unless root set another S3-compatible endpoint in recovery.conf (S3_ENDPOINT, e.g. tests).
-        host = r"s3\.[a-z0-9-]+\.amazonaws\.com"
-        if (conf.get("S3_ENDPOINT") or "").strip():
-            host = "(?:%s|%s)" % (host, re.escape(conf["S3_ENDPOINT"].strip().rstrip("/")))
-        m = re.match(r"^s3:%s/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])/repos/[0-9a-f-]{36}/[0-9a-f-]{36}/[a-z0-9][a-z0-9._-]{0,62}$" % host, str(store.get("repo") or ""))
-        if not m:
-            return "the S3 repository address isn't one OpsX makes"
-        if "s3:" + m.group(1) not in allowed:
-            return "the bucket %s isn't an allowed store in recovery.conf: run OpsX's connection command again" % m.group(1)
-        aws = store.get("aws") or {}
-        if not all(isinstance(aws.get(k), str) and aws.get(k) for k in ("accessKeyId", "secretAccessKey", "sessionToken", "region")) or not store.get("password"):
-            return "the plan carries no S3 session or repository password"
-        return None
-    if not allowed:
-        return "recovery.conf allows no store (STORES): reinstall the agent with --store"
-    if store.get("kind") == "folder":
-        p = os.path.normpath(str(store.get("path") or ""))
-        if not p.startswith("/"):
-            return "the store folder must be an absolute path"
-        if any(s.startswith("folder:") and under(p, os.path.normpath(s[7:])) for s in allowed):
-            return None
-        return "the folder %s isn't an allowed store in recovery.conf" % p
-    if store.get("kind") == "opsx":
-        u = str(store.get("url") or "")
-        if not re.match(r"^https?://[A-Za-z0-9.\-:\[\]]+(/[A-Za-z0-9._~/%\-]*)?$", u):
-            return "the store address isn't a plain http(s) URL"
-        if any(re.match(r"^https?://", s) and (u == s.rstrip("/") or u.startswith(s.rstrip("/") + "/")) for s in allowed):
-            return None
-        return "%s isn't an allowed store in recovery.conf" % u.split("/api/")[0]
-    return "unknown store kind"
+    """One application's Restic repository in the bucket recovery.conf names (STORES s3:<bucket>); AWS's S3 endpoints only,
+    unless root set another S3-compatible endpoint in recovery.conf (S3_ENDPOINT, e.g. tests)."""
+    if store.get("kind") != "s3":
+        return "this agent backs up to S3 only (package exports were retired)"
+    host = r"s3\.[a-z0-9-]+\.amazonaws\.com"
+    if (conf.get("S3_ENDPOINT") or "").strip():
+        host = "(?:%s|%s)" % (host, re.escape(conf["S3_ENDPOINT"].strip().rstrip("/")))
+    m = re.match(r"^s3:%s/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])/repos/[0-9a-f-]{36}/[0-9a-f-]{36}/[a-z0-9][a-z0-9._-]{0,62}$" % host, str(store.get("repo") or ""))
+    if not m:
+        return "the S3 repository address isn't one OpsX makes"
+    if "s3:" + m.group(1) not in allowed_stores(conf):
+        return "the bucket %s isn't an allowed store in recovery.conf: run OpsX's connection command again" % m.group(1)
+    sealed = store.get("sealed")
+    if not isinstance(sealed, list) or not sealed or not all(isinstance(x, str) and re.match(r"^[A-Za-z0-9+/=]{16,1024}$", x) for x in sealed):
+        return "the plan carries no sealed S3 session"
+    return None
 
 
 def in_scope(conf, p):
@@ -1187,9 +1168,9 @@ def in_scope(conf, p):
     return None
 
 
-def check_plan(plan, job, kind, conf):
-    if plan.get("format") != "opsx-plan/1" or plan.get("kind") != kind or plan.get("job") != job:
-        fail("the plan isn't an OpsX %s plan for job %s" % (kind, job), "refused")
+def check_plan(plan, job, conf):
+    if plan.get("format") != "opsx-plan/1" or plan.get("kind") != "export" or plan.get("job") != job:
+        fail("the plan isn't an OpsX backup plan for job %s" % job, "refused")
     if plan.get("host") != socket.gethostname():
         fail("the plan is for %s, this server is %s" % (plan.get("host"), socket.gethostname()), "refused")
     try:
@@ -1198,42 +1179,71 @@ def check_plan(plan, job, kind, conf):
         fail("the plan has no valid expiry", "refused")
     if exp < time.time():
         fail("the plan expired at %s; ask OpsX for a new one" % plan.get("expiresAt"), "refused")
-    if kind == "export":
-        r = plan.get("recipients")
-        if (plan.get("store") or {}).get("kind") == "s3":
-            if r or plan.get("encryption") != "restic":
-                fail("an S3 plan is encrypted by Restic: it holds no age recipients", "refused")
-        elif plan.get("encryption") == "none":
-            if r or any(c.get("secrets") for c in plan.get("components") or []) or any(x.get("included") for x in plan.get("secrets") or []):
-                fail("an unencrypted plan may hold no recipients and no secret", "refused")
-        elif not isinstance(r, list) or not r or not all(isinstance(x, str) and re.match(r"^age1[0-9a-z]{58}$", x) for x in r):
-            fail("the plan has no valid age recipients", "refused")
-        why = store_allowed(conf, plan.get("store") or {})
-        if why:
-            fail(why, "refused")
-        comps = plan.get("components")
-        if not isinstance(comps, list) or not comps:
-            fail("the plan has no components", "refused")
-        names = set()
-        for c in comps:
-            if c.get("adapter") not in ADAPTER_NAMES or not re.match(r"^[a-z0-9][a-z0-9._-]{0,60}$", str(c.get("name", ""))) or c["name"] in names:
-                fail("component %r isn't valid" % c.get("name"), "refused")
-            names.add(c["name"])
-            for p in list(c.get("paths") or []) + [v.get("mountpoint") for v in c.get("volumes") or [] if isinstance(v, dict)]:
-                if p:
-                    why = in_scope(conf, p)
-                    if why:
-                        fail("component %s: %s" % (c["name"], why), "refused")
-        pb = plan.get("partBytes")
-        if not isinstance(pb, int) or pb < (1 << 20) or pb > (4 << 30):
-            fail("partBytes must be between 1 MiB and 4 GiB", "refused")
-    else:
-        why = store_allowed(conf, plan.get("source") or {})
-        if why:
-            fail(why, "refused")
+    if plan.get("recipients") or plan.get("encryption") != "restic":
+        fail("a plan to S3 is encrypted by Restic: it holds no age recipients", "refused")
+    why = store_allowed(conf, plan.get("store") or {})
+    if why:
+        fail(why, "refused")
+    comps = plan.get("components")
+    if not isinstance(comps, list) or not comps:
+        fail("the plan has no components", "refused")
+    names = set()
+    for c in comps:
+        if c.get("adapter") not in ADAPTER_NAMES or not re.match(r"^[a-z0-9][a-z0-9._-]{0,60}$", str(c.get("name", ""))) or c["name"] in names:
+            fail("component %r isn't valid" % c.get("name"), "refused")
+        names.add(c["name"])
+        for p in list(c.get("paths") or []) + [v.get("mountpoint") for v in c.get("volumes") or [] if isinstance(v, dict)]:
+            if p:
+                why = in_scope(conf, p)
+                if why:
+                    fail("component %s: %s" % (c["name"], why), "refused")
 
 
-def v_prepare(a, conf, kind="export"):
+# ---- This server's key: secrets from OpsX are encrypted to it ---------------------------------------------------------------
+
+def agent_public_key():
+    """The public half of this server's own key (base64 of the SPKI DER), made on first use (RSA 3072, root-only)."""
+    try:
+        if not os.path.exists(AGENT_KEY):
+            os.makedirs(STATE, mode=0o700, exist_ok=True)
+            tmp = AGENT_KEY + ".tmp"
+            old = os.umask(0o077)
+            try:
+                rc, txt = run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", tmp], 60)
+            finally:
+                os.umask(old)
+            if rc != 0:
+                return None
+            os.replace(tmp, AGENT_KEY)
+        p = subprocess.run(["openssl", "pkey", "-in", AGENT_KEY, "-pubout", "-outform", "DER"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=RUN_ENV, timeout=20)
+        return base64.b64encode(p.stdout).decode("ascii") if p.returncode == 0 and p.stdout else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def unseal(chunks):
+    """The JSON OpsX encrypted to this server's key: each chunk RSA-OAEP (SHA-256), decrypted by openssl through stdin."""
+    out_b = b""
+    for c in chunks:
+        p = subprocess.run(["openssl", "pkeyutl", "-decrypt", "-inkey", AGENT_KEY, "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
+                            "-pkeyopt", "rsa_mgf1_md:sha256"], input=base64.b64decode(c), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=RUN_ENV, timeout=20)
+        if p.returncode != 0:
+            raise ValueError("the plan's secrets aren't for this server's key (was the agent reinstalled? OpsX asks for its key again)")
+        out_b += p.stdout
+    return json.loads(out_b.decode("utf-8"))
+
+
+def write_secret(job, secret):
+    """The decrypted session and password for this job only, root-only, removed with the job (cleanup)."""
+    aws = secret.get("aws") or {}
+    if not all(isinstance(aws.get(k), str) and aws[k] for k in ("accessKeyId", "secretAccessKey", "sessionToken", "region")):
+        raise ValueError("the sealed secret holds no S3 session")
+    have = read_json(jdir(job, "secret.json"), {}) or {}
+    have.update({k: v for k, v in secret.items() if v})
+    write_json(jdir(job, "secret.json"), have)
+
+
+def v_prepare(a, conf):
     """One chunk of a signed plan: {job, seq, of, data}; the last call adds {sig}. Nothing runs until `start`."""
     job = job_id(a)
     seq, of, data = a.get("seq"), a.get("of"), a.get("data")
@@ -1261,56 +1271,51 @@ def v_prepare(a, conf, kind="export"):
         plan = json.loads(payload.decode("utf-8"))
     except ValueError:
         fail("the plan isn't JSON", "refused")
-    check_plan(plan, job, kind, conf)
+    check_plan(plan, job, conf)
     shutil.rmtree(os.path.join(d, "chunks"), ignore_errors=True)
-    write_json(os.path.join(d, "plan.json"), plan)
-    checks = preflight(plan, conf, kind)
-    st = set_state(job, kind=kind, state="prepared", plan=plan.get("package") or plan.get("job"), checks=checks, error=None)
+    try:
+        write_secret(job, unseal(plan["store"]["sealed"]))
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        fail(str(e)[:300], "refused")
+    write_json(os.path.join(d, "plan.json"), plan)  # the secrets stay sealed in it
+    checks = preflight(plan, conf)
+    st = set_state(job, kind="export", state="prepared", plan=plan.get("package") or plan.get("job"), checks=checks, error=None)
     out({"job": job, "prepared": True, "checks": checks, "ok": all(c["ok"] for c in checks)})
 
 
-def preflight(plan, conf, kind):
+def v_renew(a, conf):
+    """A fresh S3 session for a running or resumed backup: {job, sealed, sig}, signed by OpsX over "job\nchunk\nchunk…"."""
+    job = job_id(a)
+    sealed = a.get("sealed")
+    if not os.path.exists(jdir(job, "plan.json")) or not isinstance(sealed, list) or not sealed or not all(isinstance(x, str) for x in sealed):
+        fail("renew needs a prepared job and a sealed session", "refused")
+    if not verify_signature(conf, ("%s\n%s" % (job, "\n".join(sealed))).encode("utf-8"), str(a.get("sig") or ""), jdir(job)):
+        fail("the session isn't signed by OpsX's key in recovery.conf: refused", "refused")
+    try:
+        secret = unseal(sealed)
+        write_secret(job, secret)
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        fail(str(e)[:300], "refused")
+    out({"job": job, "renewed": True, "expiration": (secret.get("aws") or {}).get("expiration")})
+
+
+def preflight(plan, conf):
     res = []
-    s3 = kind == "export" and (plan.get("store") or {}).get("kind") == "s3"
-    for t in ("tar", "openssl") if s3 else ("tar", "age", "zstd", "openssl"):
+    for t in ("tar", "openssl"):
         res.append({"name": t, "ok": bool(shutil.which(t, path=RUN_ENV["PATH"])), "detail": "" if shutil.which(t, path=RUN_ENV["PATH"]) else "not installed (apt/dnf install %s)" % t})
-    if s3:
-        try:
-            exe = ensure_restic(plan.get("restic") or {})
-            res.append({"name": "restic", "ok": True, "detail": exe})
-        except OSError as e:
-            res.append({"name": "restic", "ok": False, "detail": str(e)[:300]})
+    try:
+        exe = ensure_restic(plan.get("restic") or {})
+        res.append({"name": "restic", "ok": True, "detail": exe})
+    except OSError as e:
+        res.append({"name": "restic", "ok": False, "detail": str(e)[:300]})
     try:
         sv = os.statvfs(STATE)
         free = sv.f_bavail * sv.f_frsize
     except OSError:
         free = 0
-    need = (256 << 20) if s3 else 2 * int(plan.get("partBytes") or (1 << 30)) + (64 << 20) if kind == "export" else int(plan.get("estimateBytes") or 0) * 2
-    res.append({"name": "space for staging in %s" % STATE, "ok": free >= need, "detail": "%d MiB free, %d MiB needed" % (free >> 20, need >> 20)})
-    store = plan.get("store") if kind == "export" else plan.get("source")
-    if (store or {}).get("kind") == "folder":
-        p = store["path"]
-        if kind == "export" and under(os.path.normpath(p), LOCAL_EXPORTS):
-            os.makedirs(p, mode=0o700, exist_ok=True)  # the server's own folder is made when first used
-        ok = os.path.isdir(p) and os.access(p, os.W_OK if kind == "export" else os.R_OK)
-        res.append({"name": "store folder %s" % p, "ok": ok, "detail": "" if ok else "missing or not writable"})
-        if ok and kind == "export" and plan.get("estimateBytes"):
-            sv = os.statvfs(p)
-            f2 = sv.f_bavail * sv.f_frsize
-            res.append({"name": "space in the store folder", "ok": f2 >= plan["estimateBytes"] * 1.05, "detail": "%d MiB free, about %d MiB needed" % (f2 >> 20, plan["estimateBytes"] >> 20)})
-    if kind == "restore":
-        keys = key_files(conf)
-        res.append({"name": "recovery key on this server", "ok": bool(keys), "detail": "%d key file(s) in %s" % (len(keys), conf.get("KEYS_DIR") or KEYS_DIR_DEFAULT) if keys
-                    else "put the recovery key in %s (root, mode 600): OpsX never holds it" % (conf.get("KEYS_DIR") or KEYS_DIR_DEFAULT)})
+    need = 256 << 20  # Restic's cache and small documents; backup data is never staged on this server
+    res.append({"name": "space in %s" % STATE, "ok": free >= need, "detail": "%d MiB free, %d MiB needed" % (free >> 20, need >> 20)})
     return res
-
-
-def key_files(conf):
-    d = conf.get("KEYS_DIR") or KEYS_DIR_DEFAULT
-    try:
-        return sorted(os.path.join(d, e.name) for e in os.scandir(d) if e.is_file() and e.name.endswith(".key"))
-    except OSError:
-        return []
 
 
 def v_start(a, conf):
@@ -1334,7 +1339,7 @@ def v_start(a, conf):
     set_state(job, state="running", phase=phase, error=None, startedAt=st.get("startedAt") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     log = open(jdir(job, "job.log"), "ab")
     arg = base64.urlsafe_b64encode(json.dumps({"job": job, "phase": phase}).encode()).decode().rstrip("=")
-    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_run" if st.get("kind") == "export" else "_restore", arg],
+    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_run", arg],
                      stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=RUN_ENV, cwd="/", start_new_session=True, close_fds=True)
     out({"job": job, "started": True, "phase": phase})
 
@@ -1389,127 +1394,7 @@ def v_cleanup(a, _conf):
     out({"job": job, "removed": True})
 
 
-def v_seal(a, conf):
-    """Writes OpsX's signature of PACKAGE.json into a folder store (an OpsX store gets it from OpsX directly)."""
-    job = job_id(a)
-    plan = read_json(jdir(job, "plan.json"))
-    st = read_json(jdir(job, "state.json"), {}) or {}
-    if not plan or st.get("state") != "done" or (plan.get("store") or {}).get("kind") != "folder":
-        fail("only a finished export to a folder store is sealed here", "refused")
-    pkg = os.path.join(plan["store"]["path"], plan["package"])
-    with open(os.path.join(pkg, "PACKAGE.json"), "rb") as f:
-        payload = f.read()
-    sig = str(a.get("sig") or "")
-    if not verify_signature(conf, payload, sig, jdir(job)):
-        fail("that signature doesn't match PACKAGE.json and OpsX's key", "refused")
-    with open(os.path.join(pkg, "PACKAGE.json.sig"), "w") as f:
-        f.write(sig + "\n")
-    set_state(job, sealed=True)
-    out({"job": job, "sealed": True})
-
-
-# ---- Stores -------------------------------------------------------------------------------------------------------------
-
-class FolderStore:
-    def __init__(self, path, package):
-        self.root = os.path.join(path, package)
-        os.makedirs(self.root, mode=0o700, exist_ok=True)
-
-    def put(self, name, src):
-        dst = os.path.join(self.root, name)
-        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
-        shutil.move(src, dst + ".tmp")
-        os.replace(dst + ".tmp", dst)
-
-    def put_bytes(self, name, data):
-        dst = os.path.join(self.root, name)
-        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
-        with open(dst + ".tmp", "wb") as f:
-            f.write(data)
-        os.replace(dst + ".tmp", dst)
-
-    def has(self, name, size):
-        try:
-            return os.path.getsize(os.path.join(self.root, name)) == size
-        except OSError:
-            return False
-
-    def local(self):
-        return True
-
-
-class OpsxStore:
-    """HTTP(S) PUT of each finished part to OpsX, with this job's one-time upload token. Retried with back-off."""
-
-    def __init__(self, url, token, pin=None):
-        import urllib.parse
-        self.u = urllib.parse.urlsplit(url)
-        self.base = self.u.path.rstrip("/")
-        self.token, self.pin = token, (pin or "").replace(":", "").lower()
-
-    def _conn(self):
-        import http.client
-        import ssl
-        if self.u.scheme == "https":
-            ctx = ssl.create_default_context()
-            if self.pin:  # a pinned self-signed certificate: checked by its SHA-256 below instead of a CA
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-            c = http.client.HTTPSConnection(self.u.hostname, self.u.port or 443, timeout=120, context=ctx)
-            c.connect()
-            if self.pin and hashlib.sha256(c.sock.getpeercert(binary_form=True)).hexdigest() != self.pin:
-                c.close()
-                raise OSError("OpsX's certificate doesn't match the pinned fingerprint")
-            return c
-        return http.client.HTTPConnection(self.u.hostname, self.u.port or 80, timeout=120)
-
-    def _send(self, name, body, size, sha):
-        import urllib.parse
-        last = None
-        for attempt in range(5):
-            try:
-                c = self._conn()
-                if hasattr(body, "seek"):
-                    body.seek(0)
-                c.request("PUT", "%s?name=%s" % (self.base, urllib.parse.quote(name, safe="")), body=body,
-                          headers={"Authorization": "Bearer " + self.token, "Content-Length": str(size), "X-Content-Sha256": sha,
-                                   "X-OpsX-Request": "1", "Content-Type": "application/octet-stream"})
-                r = c.getresponse()
-                txt = r.read(2000).decode("utf-8", "replace")
-                c.close()
-                if r.status in (200, 201, 204):
-                    return
-                if r.status in (400, 401, 403, 404, 409, 413):
-                    raise PermissionError("OpsX refused %s: %d %s" % (name, r.status, txt[:200]))
-                last = "HTTP %d %s" % (r.status, txt[:200])
-            except PermissionError:
-                raise
-            except (OSError, Exception) as e:  # network trouble: retried
-                last = str(e)
-            time.sleep(min(60, 2 ** attempt * 3))
-        raise OSError("couldn't send %s to OpsX after 5 tries: %s" % (name, last))
-
-    def put(self, name, src):
-        size = os.path.getsize(src)
-        sha = hash_file(src)
-        with open(src, "rb") as f:
-            self._send(name, f, size, sha)
-        os.remove(src)
-
-    def put_bytes(self, name, data):
-        self._send(name, data, len(data), hashlib.sha256(data).hexdigest())
-
-    def has(self, name, size):
-        return False
-
-    def local(self):
-        return False
-
-
-# ---- Restic in S3 (ADR-0016 amendment 4) ----------------------------------------------------------------------------------
-# Every file of a backup becomes one Restic snapshot in the application's repository, read from stdin: the data goes from
-# this server straight to S3, compressed, deduplicated and encrypted by Restic. The session OpsX gives is short, limited
-# to this application's folder, and can't delete backups.
+# ---- Restic --------------------------------------------------------------------------------------------------------------
 
 RESTIC_DIR = os.path.join(STATE, "bin")
 
@@ -1556,24 +1441,60 @@ def ensure_restic(want):
     return dst
 
 
-def restic_env(plan):
-    s = plan["store"]
-    a = s["aws"]
+class CredServer:
+    """Restic's S3 session, served on 127.0.0.1 only and to Restic only (a random token), from this job's secret file:
+    Restic fetches it again once it expires, so a session `renew` brought in is used without restarting the backup."""
+
+    def __init__(self, job):
+        import http.server
+        import secrets
+        import threading
+        path, token = jdir(job, "secret.json"), secrets.token_hex(24)
+        self.token = token
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get("Authorization") != token:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                a = (read_json(path, {}) or {}).get("aws") or {}
+                body = json.dumps({"AccessKeyId": a.get("accessKeyId"), "SecretAccessKey": a.get("secretAccessKey"), "Token": a.get("sessionToken"),
+                                   "Expiration": a.get("expiration")}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d/creds" % self.srv.server_port
+
+
+def restic_env(job, plan, cred):
+    secret = read_json(jdir(job, "secret.json"), {}) or {}
     cache = os.path.join(STATE, "restic-cache")
     os.makedirs(cache, mode=0o700, exist_ok=True)
-    return dict(RUN_ENV, HOME=STATE, RESTIC_REPOSITORY=s["repo"], RESTIC_PASSWORD=s["password"], RESTIC_CACHE_DIR=cache,
-                AWS_ACCESS_KEY_ID=a["accessKeyId"], AWS_SECRET_ACCESS_KEY=a["secretAccessKey"], AWS_SESSION_TOKEN=a["sessionToken"], AWS_DEFAULT_REGION=a["region"])
+    return dict(RUN_ENV, HOME=STATE, RESTIC_REPOSITORY=plan["store"]["repo"], RESTIC_PASSWORD=secret.get("password") or "", RESTIC_CACHE_DIR=cache,
+                AWS_CONTAINER_CREDENTIALS_FULL_URI=cred.url, AWS_CONTAINER_AUTHORIZATION_TOKEN=cred.token,
+                AWS_DEFAULT_REGION=(secret.get("aws") or {}).get("region") or "us-east-1")
 
 
 class S3Store:
     """put/put_bytes like the other stores, each as one Restic snapshot of a single file (stdin)."""
 
-    def __init__(self, plan):
+    def __init__(self, job, plan, cred):
         self.plan = plan
         self.exe = ensure_restic(plan.get("restic") or {})
-        self.env = restic_env(plan)
+        self.env = restic_env(job, plan, cred)
         self.tags = ["opsx-job=%s" % plan["job"]] + (["opsx-app=%s" % plan["appSlug"]] if plan.get("appSlug") else []) + (["opsx-type=%s" % plan["backupType"]] if plan.get("backupType") else [])
         self.snapshots = {}
+        # Stale locks only (a killed backup's on this host, or older than 30 min); a live backup's lock stays.
+        subprocess.run([self.exe, "unlock"], env=self.env, cwd="/", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
 
     def start(self, filename):
         """A Restic process reading one file from stdin; its JSON output goes to a file (a full pipe would stall it)."""
@@ -1636,17 +1557,6 @@ def hash_file(path):
     return h.hexdigest()
 
 
-def open_store(plan):
-    s = plan["store"]
-    if s["kind"] == "folder":
-        return FolderStore(s["path"], plan["package"])
-    if s["kind"] == "s3":
-        return S3Store(plan)
-    return OpsxStore(s["url"], s["token"], s.get("tlsPin"))
-
-
-# ---- The export runner (background) -------------------------------------------------------------------------------------
-
 class Cancelled(Exception):
     pass
 
@@ -1668,18 +1578,17 @@ def popen(argv, user=None, stdin=None):
                             stderr=subprocess.PIPE, preexec_fn=pre, env=env, cwd="/")
 
 
-# Read-back checks while a stream is written (fixed commands, no input from the plan): a tar stream is listed back (its
-# member count), a database dump's table of contents is read, other compressed streams are tested.
-TAR_CHECK = ["bash", "-c", "set -o pipefail; zstd -dcq | tar -tf - | wc -l"]
-TAR_PLAIN_CHECK = ["bash", "-c", "set -o pipefail; tar -tf - | wc -l"]
-ZSTD_CHECK = ["zstd", "-tq"]
+# Read-back checks while a stream passes (fixed commands, no input from the plan): a tar stream is listed back (its member
+# count), a database dump's whole content is read. Other streams are checked by Restic itself, chunk by chunk.
+TAR_CHECK = ["bash", "-c", "set -o pipefail; tar -tf - | wc -l"]
+ZSTD_CHECK = None
 # Reads the whole dump (not only its table of contents) and counts its entries; the script output goes nowhere.
 PG_LIST_CHECK = ["bash", "-c", "set -o pipefail; pg_restore -f - | awk '/^-- Name: /{n++} END{print n+0}'"]
 
 
 def check_tool(check):
     """The program a check really needs (the bash wrappers need it, not bash)."""
-    return "pg_restore" if check is PG_LIST_CHECK else "tar" if check is TAR_PLAIN_CHECK else "zstd"
+    return "pg_restore" if check is PG_LIST_CHECK else "tar"
 
 
 class Broken:
@@ -1711,36 +1620,21 @@ def finish_check(checker, check):
         return {"ok": None, "detail": "not checked: this server's pg_restore is older than the database that made the dump"}
     ok = rc == 0 and not broken
     res = {"ok": ok, "detail": "" if ok else (err[-200:] or "the check stopped reading early")}
-    if ok and check in (TAR_CHECK, TAR_PLAIN_CHECK, PG_LIST_CHECK):
+    if ok and check in (TAR_CHECK, PG_LIST_CHECK):
         res["tocEntries" if check is PG_LIST_CHECK else "members"] = int(out.splitlines()[-1]) if out and out.splitlines()[-1].isdigit() else 0
     return res
-
-
-class Plain:
-    """Stands in for age in an unencrypted lab package: the same stdin/wait/stderr, written as it is."""
-
-    def __init__(self, path):
-        self.stdin = open(path, "wb")
-        self.stderr = None
-
-    def wait(self):
-        return 0
-
-    def kill(self):
-        pass
 
 
 class Runner:
     def __init__(self, job, plan, conf):
         self.job, self.plan, self.conf = job, plan, conf
-        self.store = open_store(plan)
+        self.cred = CredServer(job)
+        self.store = S3Store(job, plan, self.cred)
         self.staging = jdir(job, "staging")
         os.makedirs(self.staging, mode=0o700, exist_ok=True)
-        self.recipients = plan["recipients"]
-        self.s3 = isinstance(self.store, S3Store)
-        self.suffix = ".age" if self.recipients else ""
-        self.part_bytes = int(plan["partBytes"])
-        self.rate = int(plan.get("rateLimit") or self.conf.get("RATE_LIMIT") or 0)
+        # The lower of OpsX's rate and the server's own RATE_LIMIT (recovery.conf wins over anything OpsX asks).
+        rates = [int(r) for r in (plan.get("rateLimit"), self.conf.get("RATE_LIMIT")) if r and int(r) > 0]
+        self.rate = min(rates) if rates else 0
         self.done = read_json(jdir(job, "done.json"), {"streams": {}}) or {"streams": {}}
         self.bytes_in = sum(s.get("bytes", 0) for s in self.done["streams"].values())
         self.t0 = time.time()
@@ -1769,104 +1663,30 @@ class Runner:
         else:
             self.sent_window = (t, sent)
 
-    def progress(self, comp, stream, parts):
-        set_state(self.job, component=comp, stream=stream, bytesIn=self.bytes_in, partsDone=parts,
-                  rate=int(self.bytes_in / max(1.0, time.time() - self.t0)))
+    def progress(self, comp, stream):
+        set_state(self.job, component=comp, stream=stream, bytesIn=self.bytes_in, rate=int(self.bytes_in / max(1.0, time.time() - self.t0)))
 
-    def stream(self, comp, sname, src_procs, compression, meta=None, check=None):
-        """Reads the last process's stdout, cuts it into parts, encrypts each with age, stores it. Returns the stream entry.
-        `check` (a fixed command) reads the same plaintext as it passes, so the stream is proven readable before it is
-        encrypted: a tar listing (member count), pg_restore --list (database table of contents) or zstd -t."""
+    def stream(self, comp, sname, src_procs, compression=None, meta=None, check=None):
+        """The stream goes uncompressed into one Restic snapshot (Restic compresses and deduplicates); the same bytes pass
+        through the read-back check. A stream that finished before (a resumed job) isn't sent again."""
         key = "%s/%s" % (comp, sname)
         prev = self.done["streams"].get(key)
         if prev and prev.get("complete"):
+            for p in src_procs:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
             return prev
-        if self.s3:
-            return self.stream_restic(comp, sname, src_procs, meta, check)
+        kind = (meta or {}).get("kind", "tar")
+        ext = {"tar": ".tar", "docker_volume": ".tar", "docker_image": ".tar", "pg_dump": ".dump", "pg_globals": ".sql", "pg_dumpall": ".sql"}.get(kind, ".bin")
+        filename = "%s.%s%s" % (comp, sname, ext)
+        if kind == "docker_image":
+            check = TAR_CHECK
         src = src_procs[-1].stdout
         checker = None
         if check and shutil.which(check_tool(check), path=RUN_ENV["PATH"]):
             # Output to files, not pipes: a full pipe would stop the checker reading and stall the stream.
-            out_f, err_f = tempfile.TemporaryFile(), tempfile.TemporaryFile()
-            checker = subprocess.Popen(check, stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, env=RUN_ENV)
-            checker.out_f, checker.err_f = out_f, err_f
-        h = hashlib.sha256()
-        parts, total, idx = [], 0, 0
-        while True:
-            self.check_cancel(src_procs)
-            name = "parts/%s/%s.%04d%s" % (comp, sname, idx, self.suffix)
-            tmp = os.path.join(self.staging, "%s.%s.%04d%s" % (comp, sname, idx, self.suffix))
-            if self.recipients:
-                argv = ["age", "-e"]
-                for r in self.recipients:
-                    argv += ["-r", r]
-                enc = subprocess.Popen(argv + ["-o", tmp], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
-            else:
-                enc = Plain(tmp)
-            n = 0
-            eof = False
-            while n < self.part_bytes:
-                b = src.read(min(1 << 20, self.part_bytes - n))
-                if not b:
-                    eof = True
-                    break
-                h.update(b)
-                enc.stdin.write(b)
-                if checker:
-                    try:
-                        checker.stdin.write(b)
-                    except BrokenPipeError:
-                        checker = Broken(checker)
-                n += len(b)
-                self.bytes_in += len(b)
-                self.throttle(len(b))
-                if n % (64 << 20) < (1 << 20):
-                    self.check_cancel(src_procs + [enc])
-                    self.progress(comp, sname, len(parts))
-            enc.stdin.close()
-            if enc.wait() != 0:
-                raise OSError("age failed: %s" % enc.stderr.read().decode("utf-8", "replace")[-200:])
-            if n == 0 and idx > 0:
-                os.remove(tmp)
-                break
-            size, sha = os.path.getsize(tmp), hash_file(tmp)
-            self.store.put(name, tmp)
-            parts.append({"name": name, "bytes": size, "sha256": sha})
-            total += n
-            idx += 1
-            self.progress(comp, sname, len(parts))
-            if eof:
-                break
-        errs = []
-        for p in src_procs:
-            err = p.stderr.read().decode("utf-8", "replace") if p.stderr else ""
-            rc = p.wait()
-            errs.append((os.path.basename(str(p.args[0])), rc, err.strip()[-300:]))
-        entry = {"name": sname, "kind": (meta or {}).get("kind", "tar"), "compression": compression, "bytes": total, "sha256": h.hexdigest(),
-                 "parts": [p["name"] for p in parts], "partFiles": parts, "meta": {k: v for k, v in (meta or {}).items() if k != "kind"}, "complete": True}
-        warn = []
-        for prog, rc, err in errs:
-            if prog == "tar" and rc == 1:
-                warn.append("some files changed while they were read (live copy): %s" % err[-160:])
-            elif rc != 0:
-                raise OSError("%s failed (exit %s): %s" % (prog, rc, err))
-        entry["warnings"] = warn
-        entry["check"] = finish_check(checker, check)
-        self.done["streams"][key] = entry
-        write_json(jdir(self.job, "done.json"), self.done)
-        return entry
-
-    def stream_restic(self, comp, sname, src_procs, meta, check):
-        """S3: the stream goes uncompressed into one Restic snapshot (Restic compresses and deduplicates); the same bytes
-        pass through the read-back check, as in a package."""
-        key = "%s/%s" % (comp, sname)
-        kind = (meta or {}).get("kind", "tar")
-        ext = {"tar": ".tar", "docker_volume": ".tar", "docker_image": ".tar", "pg_dump": ".dump", "pg_globals": ".sql", "pg_dumpall": ".sql"}.get(kind, ".bin")
-        filename = "%s.%s%s" % (comp, sname, ext)
-        check = TAR_PLAIN_CHECK if check is TAR_CHECK or kind == "docker_image" else None if check is ZSTD_CHECK else check
-        src = src_procs[-1].stdout
-        checker = None
-        if check and shutil.which(check_tool(check), path=RUN_ENV["PATH"]):
             out_f, err_f = tempfile.TemporaryFile(), tempfile.TemporaryFile()
             checker = subprocess.Popen(check, stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, env=RUN_ENV)
             checker.out_f, checker.err_f = out_f, err_f
@@ -1897,14 +1717,14 @@ class Runner:
             self.throttle(len(b))
             if total % (64 << 20) < (1 << 20):
                 self.check_cancel(src_procs + [rp])
-                self.progress(comp, sname, 0)
+                self.progress(comp, sname)
         errs = []
         for p in src_procs:
             err = p.stderr.read().decode("utf-8", "replace") if p.stderr else ""
             errs.append((os.path.basename(str(p.args[0])), p.wait(), err.strip()[-300:]))
         stored = self.store.finish(rp, filename)
         entry = {"name": sname, "kind": kind, "compression": "restic", "bytes": total, "sha256": h.hexdigest(), "file": filename, "snapshot": stored["snapshot"],
-                 "dataAdded": stored["dataAdded"], "parts": [], "meta": {k: v for k, v in (meta or {}).items() if k != "kind"}, "complete": True}
+                 "dataAdded": stored["dataAdded"], "meta": {k: v for k, v in (meta or {}).items() if k != "kind"}, "complete": True}
         warn = []
         for prog, rc, err in errs:
             if prog == "tar" and rc == 1:
@@ -1915,15 +1735,11 @@ class Runner:
         entry["check"] = finish_check(checker, check) if check else {"ok": None, "detail": "stored by Restic, which checks every chunk it writes"}
         self.done["streams"][key] = entry
         write_json(jdir(self.job, "done.json"), self.done)
-        self.progress(comp, sname, 0)
+        self.progress(comp, sname)
         return entry
 
     def zstd(self, procs):
-        if self.s3:
-            return procs  # Restic compresses; a compressed stream wouldn't deduplicate
-        z = subprocess.Popen(["zstd", "-T0", "-3", "-q", "-c"], stdin=procs[-1].stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=RUN_ENV)
-        procs[-1].stdout.close()
-        return procs + [z]
+        return procs  # Restic compresses; a compressed stream wouldn't deduplicate
 
     def tar(self, comp, sname, paths, excludes, newer=None, cwd="/", extra=()):
         rel = [os.path.relpath(p, cwd) if p.startswith("/") else p for p in paths if os.path.lexists(os.path.join(cwd, p))]
@@ -1933,7 +1749,7 @@ class Runner:
         rc, h = run(["tar", "--help"], 10)
         if "--acls" in (h or ""):
             argv[2:2] = ["--xattrs", "--xattrs-include=*", "--acls"]
-        if self.s3 and "--sort" in (h or ""):
+        if "--sort" in (h or ""):
             # The same files give the same bytes (Restic then stores nothing again): a fixed order, and no access or change
             # times, which reading the files itself would change.
             argv[2:2] = ["--sort=name", "--pax-option=delete=atime,delete=ctime"]
@@ -1946,15 +1762,10 @@ class Runner:
         if newer:
             argv.append("--newer-mtime=@%d" % int(newer))
         argv += ["--"] + rel
-        return self.stream(comp, sname, self.zstd([popen(argv)]), "zstd", {"kind": "tar"}, check=TAR_CHECK)
-
+        return self.stream(comp, sname, [popen(argv)], None, {"kind": "tar"}, check=TAR_CHECK)
 
 def excludes_for(plan, conf, extra=()):
-    ex = set(conf["DENY"]) | {STATE, "/var/lib/opsx-restore"} | set(plan.get("exclude") or []) | set(extra)
-    s = plan.get("store") or {}
-    if s.get("kind") == "folder":
-        ex.add(s["path"])
-    return sorted(ex)
+    return sorted(set(conf["DENY"]) | {STATE, "/var/lib/opsx-restore"} | set(plan.get("exclude") or []) | set(extra))
 
 
 def capture(r, comp, phase):
@@ -2147,7 +1958,7 @@ def run_export(job, phase, conf):
         set_state(job, state="failed", error="%s: %s" % (type(e).__name__, str(e)[:400]))
 
 
-# ---- APPLICATION.md: what the package holds and where it can be used ----------------------------------------------------
+# ---- APPLICATION.md: what the backup holds and where it can be used -------------------------------------------------------
 
 COMPAT = {
     "splunk": [("Another Linux, x86_64", "Yes, with the same Splunk version and build (below)."),
@@ -2165,20 +1976,6 @@ COMPAT = {
               ("The application inside", "Not verified by OpsX: see the platform-specific items.")],
     "linux": [("Linux", "Reference only: system settings and users to compare with the new server."), ("Windows", "Not applicable.")],
 }
-READ = {
-    "tar": ("{dec} | zstd -d | sudo tar -x -p -C /TARGET",
-            "a tar archive (zstd-compressed): decrypt the parts in order, join them, then `zstd -d` and `tar -xf` (Windows 10+ has tar)"),
-    "docker_volume": ("{dec} | zstd -d | sudo tar -x -C <new volume's folder>",
-                      "a tar of the volume's contents (zstd-compressed)"),
-    "docker_image": ("{dec} | zstd -d | docker load", "a `docker save` image archive (zstd-compressed)"),
-    "pg_dump": ("{dec} > database.dump && pg_restore --list database.dump",
-                "a PostgreSQL custom-format dump (pg_restore reads it; not compressed again)"),
-    "pg_globals": ("{dec} | zstd -d > roles.sql", "SQL for roles and tablespaces (zstd-compressed)"),
-    "pg_dumpall": ("{dec} | zstd -d > all.sql", "SQL of every database (zstd-compressed)"),
-}
-WIN = ("$out = [IO.File]::Create(\"stream.bin\")\n"
-       "foreach ($p in Get-ChildItem {glob} | Sort-Object Name) {{ {win} }}\n"
-       "$out.Close()   # then: zstd -d stream.bin -o stream.tar ; tar -xf stream.tar -C D:\\target   (a pg_dump stream is already stream.bin)")
 
 
 def platform_items(paths, limit=30000, seconds=30):
@@ -2214,88 +2011,6 @@ def platform_items(paths, limit=30000, seconds=30):
                 elif head[:2] == b"#!":
                     found["scripts"].append(p)
     return found, False
-
-
-WIN_AGE = 'age -d -i KEY -o "$($p.FullName).dec" $p.FullName; $i = [IO.File]::OpenRead("$($p.FullName).dec"); $i.CopyTo($out); $i.Close()'
-WIN_PLAIN = '$i = [IO.File]::OpenRead($p.FullName); $i.CopyTo($out); $i.Close()'
-
-
-def app_doc(manifest, encrypted=True, repo=None):
-    if repo:
-        return app_doc_s3(manifest, repo)
-    src = manifest["source"]
-    sfx = ".age" if encrypted else ""
-    dec = 'for p in {parts}; do age -d -i KEY "$p"; done' if encrypted else "cat {parts}"
-    L = ["# %s" % manifest["package"], "",
-         ("Made by OpsX on %s from **%s** (%s, %s). Format `opsx-recovery/1`: " % (manifest["createdAt"], src.get("hostname"), (src.get("os") or {}).get("name"), src.get("arch")))
-         + ("every part is an age-encrypted file for the recovery keys listed in PACKAGE.json." if encrypted else
-            "**NOT ENCRYPTED** (a lab export an admin authorized): anyone with these files can read everything in them. Keep them"
-            " off shared drives, and delete them when you are done.")
-         + " This document is generated from what was captured; nothing in it is guessed.", "",
-         ("Tools you need anywhere: `age`, `zstd`, `tar` (Linux, macOS and Windows 10+ have them or packages for them). OpsX isn't needed."
-          " In the commands below KEY is your recovery key file (the age identity) and /TARGET is where the files go." if encrypted else
-          "Tools you need anywhere: `zstd` and `tar` (Linux, macOS and Windows 10+ have them or packages for them). OpsX isn't needed."
-          " In the commands below /TARGET is where the files go; the parts of a stream are joined in order."), ""]
-    for e in manifest["components"]:
-        r = e.get("restore") or {}
-        L += ["## %s (%s)" % (e["name"], e["adapter"]), ""]
-        L.append("- Support: %s · consistency: %s · size: %d bytes before encryption" % (e.get("support") or "?", e.get("consistency"), e.get("bytes") or 0))
-        if r.get("version"):
-            L.append("- Version: %s%s%s" % (r["version"], " build %s" % r["build"] if r.get("build") else "", " (%s)" % r["platform"] if r.get("platform") else ""))
-        if r.get("pgDump"):
-            L.append("- Dumped with: %s (restore with the same or a newer pg_restore)" % r["pgDump"])
-        if e["adapter"] == "splunk":
-            L.append("- SPLUNK_HOME: %s, owner %s, architecture %s%s" % (r.get("home"), r.get("owner"), r.get("arch"),
-                     "; hot buckets left out (no downtime): the newest events are missing" if r.get("hotBucketsExcluded") else ""))
-            for i in r.get("indexes") or []:
-                L.append("  - index `%s`: %s%s" % (i.get("name"), i.get("homePath"), " · cold %s" % i["coldPath"] if i.get("coldPath") else ""))
-        for db in r.get("databases") or []:
-            L.append("- Database `%s`: %s tables" % (db["name"], db.get("tables") if db.get("tables") is not None else "?"))
-        for v in r.get("volumes") or []:
-            L.append("- Docker volume `%s`" % v)
-        for im in (r.get("localImages") or []):
-            L.append("- Local image %s (saved in the package)" % ", ".join(im.get("tags") or [str(im.get("id"))[:19]]))
-        for im in (r.get("registryImages") or []):
-            L.append("- Registry image %s (not saved: pull %s)" % (", ".join(im.get("tags") or []), ", ".join(im.get("digests") or [])))
-        for p in e.get("paths") or []:
-            L.append("- Path: `%s`" % p)
-        L += ["", "**Contents and how to read them**", ""]
-        for s in e["streams"]:
-            how = READ.get(s["kind"], READ["tar"])
-            glob = "\"parts/%s/%s\".[0-9]*%s" % (e["name"], s["name"], sfx)
-            L.append("- `%s`: %s, %d part(s). Linux: `%s`" % (s["name"], how[1], len(s["parts"]), how[0].replace("{dec}", dec).format(parts=glob)))
-        if e["streams"]:
-            L += ["", "On Windows (PowerShell), per stream:", "", "```", WIN.format(glob="parts\\%s\\<stream>.*%s" % (e["name"], sfx), win=WIN_AGE if encrypted else WIN_PLAIN), "```"]
-        c = e.get("completeness") or {}
-        if c.get("checks"):
-            L += ["", "**Completeness** (checked when the backup ran): %s" % ("complete" if c.get("ok") else "NOT complete"), ""]
-            L += ["- %s %s%s" % ("✓" if x["ok"] else "✗", x["name"], ": %s" % x["detail"] if x.get("detail") else "") for x in c["checks"]]
-        if e["adapter"] not in ("postgresql", "linux"):
-            items, partial = platform_items(e.get("paths") or [])
-            if any(items.values()):
-                L += ["", "**Platform-specific items**%s" % (" (scan stopped at its limit: more may exist)" if partial else ""), ""]
-                for k, v in items.items():
-                    if v:
-                        L.append("- %d %s, e.g. %s" % (len(v), k, ", ".join("`%s`" % x for x in v[:8])))
-            if e["adapter"] == "splunk":
-                L.append("- `$SPLUNK_HOME/bin` and `lib` are Splunk's own binaries for %s: on another OS install Splunk first, then copy `etc/` and the index folders." % r.get("arch"))
-        L += ["", "**Compatibility**", "", "| Destination | Can this be used? |", "|---|---|"]
-        L += ["| %s | %s |" % row for row in COMPAT.get(e["adapter"], COMPAT["files"])]
-        if e.get("warnings"):
-            L += ["", "Notes from the backup:"] + ["- %s" % w for w in e["warnings"]]
-        L.append("")
-    sec = manifest.get("secrets") or []
-    if sec:
-        L += ["## Secrets", "", "Left out unless approved for this backup; supply them yourself where needed:", ""]
-        L += ["- `%s` (%s): %s — %s" % (s["path"], s["class"], s.get("why"), "INCLUDED" if s.get("included") else "not included") for s in sec]
-        L.append("")
-    ex = [x for x in manifest.get("exclusions") or [] if not str(x.get("why", "")).startswith("not portable")]
-    if ex:
-        L += ["## Left out on purpose", ""] + ["- `%s`: %s" % (x["path"], x["why"]) for x in ex[:200]] + [""]
-    L += ["## Checking the package without OpsX", "", "`sha256sum` each file against PACKAGE.json, or, when the package holds restore/opsx-restore,"
-          " `python3 restore/opsx-restore verify . --pubkey restore/opsx-signing-key.pem` (better: the key from your recovery kit;"
-          " the signature proves the package came from your OpsX). %s" % ("Then decrypt with your recovery key as shown above." if encrypted else "Then unpack as shown above."), ""]
-    return "\n".join(L)
 
 
 S3_READ = {
@@ -2342,6 +2057,11 @@ def app_doc_s3(manifest, repo):
         if c.get("checks"):
             L += ["", "**Completeness** (checked when the backup ran): %s" % ("complete" if c.get("ok") else "NOT complete"), ""]
             L += ["- %s %s%s" % ("✓" if x["ok"] else "✗", x["name"], ": %s" % x["detail"] if x.get("detail") else "") for x in c["checks"]]
+        if e["adapter"] not in ("postgresql", "linux"):
+            items, partial = platform_items(e.get("paths") or [])
+            if any(items.values()):
+                L += ["", "**Platform-specific items**%s" % (" (scan stopped at its limit: more may exist)" if partial else ""), ""]
+                L += ["- %d %s, e.g. %s" % (len(v), k, ", ".join("`%s`" % x for x in v[:8])) for k, v in items.items() if v]
         L += ["", "**Compatibility**", "", "| Destination | Can this be used? |", "|---|---|"]
         L += ["| %s | %s |" % row for row in COMPAT.get(e["adapter"], COMPAT["files"])]
         if e.get("warnings"):
@@ -2358,6 +2078,7 @@ def app_doc_s3(manifest, repo):
 
 
 def finish(r, entries):
+    """manifest.json, APPLICATION.md and PACKAGE.json as snapshots too; the index (with every snapshot) goes back to OpsX."""
     plan = r.plan
     facts = host_facts()
     src = dict(facts)
@@ -2366,157 +2087,34 @@ def finish(r, entries):
     for e in entries:
         e["bytes"] = sum(s.get("bytes", 0) for s in e["streams"])
         for s in e["streams"]:
-            files += s.pop("partFiles", [])
             s.pop("complete", None)
-            if s.get("snapshot"):
-                files.append({"name": s["file"], "bytes": s["bytes"], "sha256": s["sha256"], "snapshot": s["snapshot"], "dataAdded": s.get("dataAdded", 0)})
+            files.append({"name": s["file"], "bytes": s["bytes"], "sha256": s["sha256"], "snapshot": s["snapshot"], "dataAdded": s.get("dataAdded", 0)})
     manifest = {"format": "opsx-manifest/1", "package": plan["package"], "id": plan["job"], "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "agentVersion": VERSION, "source": src, "components": entries, "exclusions": plan.get("exclusions") or [],
                 "secrets": plan.get("secrets") or [], "notPortable": plan.get("notPortable") or []}
-    blob = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    argv = ["age", "-e"]
-    for x in r.recipients:
-        argv += ["-r", x]
 
-    def sealed(name, data):
-        """Encrypted for the recovery keys (name.age), or as it is in an unencrypted lab package. In S3 Restic encrypts."""
-        if not r.recipients:
-            got = r.store.put_bytes(name, data) or {}
-            files.append(dict({"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}, **({"snapshot": got["snapshot"]} if got.get("snapshot") else {})))
-            return
-        tmp = os.path.join(r.staging, name + ".age")
-        p = subprocess.run(argv + ["-o", tmp], input=data, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
-        if p.returncode != 0:
-            raise OSError("age failed on %s: %s" % (name, p.stderr.decode("utf-8", "replace")[-200:]))
-        files.append({"name": name + ".age", "bytes": os.path.getsize(tmp), "sha256": hash_file(tmp)})
-        r.store.put(name + ".age", tmp)
+    def put(name, data):
+        got = r.store.put_bytes(name, data)
+        files.append({"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "snapshot": got["snapshot"], "dataAdded": got.get("dataAdded", 0)})
 
-    sealed("manifest.json" if not r.recipients else "manifest", blob)
-    for src_name, dst in () if r.s3 else (("opsx-restore", "restore/opsx-restore"), ("README-RESTORE.md", "README-RESTORE.md")):
-        path = os.path.join(LIB, src_name)
-        if os.path.isfile(path):
-            data = open(path, "rb").read()
-            r.store.put_bytes(dst, data)
-            files.append({"name": dst, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-    if plan.get("signingKeyPem") and not r.s3:
-        data = plan["signingKeyPem"].encode()
-        r.store.put_bytes("restore/opsx-signing-key.pem", data)
-        files.append({"name": "restore/opsx-signing-key.pem", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-    # The engineer's documentation of this package: contents, formats, versions, dependencies, platform-specific items and
-    # compatibility. Encrypted like the data (it names paths and versions).
-    sealed("APPLICATION.md", app_doc(manifest, bool(r.recipients), plan["store"]["repo"] if r.s3 else None).encode("utf-8"))
+    put("manifest.json", json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    put("APPLICATION.md", app_doc_s3(manifest, plan["store"]["repo"]).encode("utf-8"))
     failed = [e["name"] for e in entries if not (e.get("completeness") or {}).get("ok", bool(e["streams"])) and e["adapter"] != "linux"]
-    index = {"format": "opsx-recovery/1", "package": plan["package"], "id": plan["job"], "createdAt": manifest["createdAt"], "server": plan.get("serverName") or facts["hostname"],
-             "agentVersion": VERSION, "restoreMinVersion": "1.0.0", "recipients": plan.get("keyFingerprints") or [],
-             "encryption": "restic" if r.s3 else "age-encryption.org/v1" if r.recipients else "none",
-             "compression": "restic" if r.s3 else "zstd", "partBytes": r.part_bytes, "backupType": plan.get("backupType"),
-             "repository": plan["store"]["repo"] if r.s3 else None, "state": "incomplete" if failed else "complete", "failed": failed,
-             "signingKeyId": plan.get("signingKeyId"), "application": plan.get("application"),
+    index = {"format": "opsx-backup/1", "package": plan["package"], "id": plan["job"], "createdAt": manifest["createdAt"], "server": plan.get("serverName") or facts["hostname"],
+             "agentVersion": VERSION, "encryption": "restic", "compression": "restic", "backupType": plan.get("backupType"), "repository": plan["store"]["repo"],
+             "state": "incomplete" if failed else "complete", "failed": failed, "signingKeyId": plan.get("signingKeyId"), "application": plan.get("application"),
              "components": [{"name": e["name"], "adapter": e["adapter"], "bytes": e["bytes"], "version": (e.get("restore") or {}).get("version"),
                              "complete": (e.get("completeness") or {}).get("ok"), "checks": len((e.get("completeness") or {}).get("checks") or []),
                              "checksPassed": len([c for c in (e.get("completeness") or {}).get("checks") or [] if c["ok"]])} for e in entries],
              "files": sorted(files, key=lambda f: f["name"])}
     data = (json.dumps(index, indent=1, sort_keys=True) + "\n").encode("utf-8")
-    if r.s3:
-        r.store.put_bytes("PACKAGE.json", data)  # its own snapshot; OpsX's index carries the snapshot ids
-    else:
-        r.store.put_bytes("PACKAGE.json", data)
-    # OpsX signs exactly these bytes, so they travel back as they are.
+    r.store.put_bytes("PACKAGE.json", data)  # its own snapshot, so the backup describes itself in S3 too
     return {"raw": data.decode("utf-8"), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-# ---- Restoring onto this server (driven by OpsX; the standalone tool does the work) ------------------------------------
-
-def run_restore(job, conf):
-    global DEADLINE, SIZE_DEADLINE
-    DEADLINE = SIZE_DEADLINE = float("inf")
-    lock = open(jdir(job, "run.lock"), "a")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    plan = read_json(jdir(job, "plan.json"))
-    src = plan["source"]
-    pkg = jdir(job, "package")
-    try:
-        os.makedirs(pkg, mode=0o700, exist_ok=True)
-        if src["kind"] == "folder":
-            pkg = os.path.join(src["path"], plan["package"])
-        else:
-            fetch_package(job, src, pkg)
-        with open(os.path.join(pkg, "PACKAGE.json"), "rb") as f:
-            payload = f.read()
-        sigp = os.path.join(pkg, "PACKAGE.json.sig")
-        if not os.path.exists(sigp) or not verify_signature(conf, payload, open(sigp).read().strip(), jdir(job)):
-            raise OSError("the package's signature doesn't match OpsX's key: not restored")
-        keys = key_files(conf)
-        if not keys:
-            raise OSError("no recovery key in %s" % (conf.get("KEYS_DIR") or KEYS_DIR_DEFAULT))
-        # The restore tool comes from the package itself, and only if the signed index vouches for its exact bytes.
-        tool = os.path.join(pkg, "restore", "opsx-restore")
-        entry = next((f for f in (json.loads(payload.decode("utf-8")).get("files") or []) if f.get("name") == "restore/opsx-restore"), None)
-        if not entry or not os.path.isfile(tool) or hash_file(tool) != entry.get("sha256"):
-            raise OSError("the package has no restore tool its signed index vouches for")
-        argv = [sys.executable, "-I", tool, "apply", pkg, "--yes"]
-        for k in keys:
-            argv += ["-i", k]
-        for opt, flag in (("moveAside", "--move-aside"), ("start", "--start"), ("pull", "--pull")):
-            if plan.get(opt):
-                argv.append(flag)
-        if plan.get("only"):
-            argv += ["--only", ",".join(plan["only"])]
-        set_state(job, component="restoring")
-        env = dict(RUN_ENV, OPSX_RESTORE_WORK=jdir(job, "work"))
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd="/")
-        work = jdir(job, "work")
-        rep = None
-        for base, _, fs in os.walk(work):
-            if "report.json" in fs:
-                rep = read_json(os.path.join(base, "report.json"))
-        log = p.stdout.decode("utf-8", "replace")
-        set_state(job, state="done" if rep else "failed", report=rep, log=log[-4000:], component=None,
-                  error=None if rep else "opsx-restore stopped: %s" % log.strip()[-400:],
-                  finishedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    except Exception as e:
-        set_state(job, state="failed", error="%s: %s" % (type(e).__name__, str(e)[:400]))
-
-
-def fetch_package(job, src, dst):
-    import urllib.parse
-    st = OpsxStore(src["url"], src["token"], src.get("tlsPin"))
-
-    def get(name, path):
-        c = st._conn()
-        c.request("GET", "%s?name=%s" % (st.base, urllib.parse.quote(name, safe="")), headers={"Authorization": "Bearer " + st.token})
-        r = c.getresponse()
-        if r.status != 200:
-            raise OSError("OpsX didn't send %s: HTTP %d" % (name, r.status))
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        with open(path, "wb") as f:
-            for b in iter(lambda: r.read(1 << 20), b""):
-                f.write(b)
-        c.close()
-
-    get("PACKAGE.json", os.path.join(dst, "PACKAGE.json"))
-    get("PACKAGE.json.sig", os.path.join(dst, "PACKAGE.json.sig"))
-    idx = read_json(os.path.join(dst, "PACKAGE.json"))
-    files = idx.get("files", [])
-    for i, f in enumerate(files):
-        n = f["name"]
-        if n.startswith("/") or ".." in n.split("/"):
-            raise OSError("unsafe file name in the package: %s" % n)
-        p = os.path.join(dst, n)
-        if not (os.path.exists(p) and os.path.getsize(p) == f["bytes"] and hash_file(p) == f["sha256"]):
-            get(n, p)
-            if hash_file(p) != f["sha256"]:
-                raise OSError("%s arrived damaged (SHA-256 differs)" % n)
-        set_state(job, component="downloading", partsDone=i + 1, partsTotal=len(files))
-
-
-def v_restore_prepare(a, conf):
-    v_prepare(a, conf, kind="restore")
-
-
 VERBS = {"info": v_info, "discover": v_discover, "inventory": v_inventory, "prepare": v_prepare, "start": v_start, "status": v_status,
-         "cancel": v_cancel, "cleanup": v_cleanup, "seal": v_seal, "restore_prepare": v_restore_prepare, "restore_start": v_start}
-INTERNAL = ("_run", "_restore")  # started by `start` itself, never reachable through the wrapper
+         "cancel": v_cancel, "cleanup": v_cleanup, "renew": v_renew}
+INTERNAL = ("_run",)  # started by `start` itself, never reachable through the wrapper
 
 
 def main():
@@ -2533,11 +2131,7 @@ def main():
         fail("the argument must be a JSON object", "refused")
     conf = read_conf()
     if verb in INTERNAL:
-        job = job_id(a)
-        if verb == "_run":
-            run_export(job, int(a.get("phase") or 1), conf)
-        else:
-            run_restore(job, conf)
+        run_export(job_id(a), int(a.get("phase") or 1), conf)
         return
     try:
         VERBS[verb](a, conf)

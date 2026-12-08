@@ -2,16 +2,17 @@
 # OpsX recovery agent installer (ADR-0016). Run as root on a Linux server, once; running it again is safe.
 # It installs the agent /usr/local/bin/opsx-recover and its helper, writes /etc/opsx/recovery.conf (what may ever be
 # exported), creates /var/lib/opsx-recover (mode 700), optionally sets up an SSH route (user opsx-recover, forced
-# command, sudo for exactly the agent), then checks the agent. Exports run only plans signed with OpsX's key
-# (--signing-key) and send encrypted parts only to the stores named with --store. Replaced files are kept as *.bak-<time>.
+# command, sudo for exactly the agent), then checks the agent. Backups run only plans signed with OpsX's key
+# (--signing-key) and go with Restic (encrypted) only to the S3 bucket named with --store s3:<bucket>. Replaced files are
+# kept as *.bak-<time>.
 #
 #   sudo ./install.sh                                   # scope: the whole file system (/)
 #   sudo ./install.sh --root /opt --root /etc --root /var/lib    # only these trees may ever be exported
 #   sudo ./install.sh --deny /srv/private               # never export this tree (/proc /sys /dev /run never are)
 #   sudo ./install.sh --ssh-key 'ssh-ed25519 AAAA... opsx-recover'   # also the SSH route (skip for AWS SSM)
-#   sudo ./install.sh --signing-key <base64 SPKI>   # OpsX's public signing key: enables exports and restores
-#   sudo ./install.sh --store https://opsx.internal:15180 --store folder:/mnt/backup   # where packages may go
-#   sudo ./install.sh --no-tools                      # don't install age and zstd from the system repositories
+#   sudo ./install.sh --signing-key <base64 SPKI>   # OpsX's public signing key: enables backups
+#   sudo ./install.sh --store s3:my-backup-bucket        # the S3 bucket backups may go to
+#   sudo ./install.sh --no-tools                      # don't install openssl from the system repositories
 #   sudo ./install.sh --uninstall                       # remove the agent, its settings and SSH access (state kept)
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -19,8 +20,7 @@ export LC_ALL=C
 
 AGENT_DST=/usr/local/bin/opsx-recover
 HELPER_DST=/usr/local/lib/opsx/recover.py
-README_DST=/usr/local/lib/opsx/README-RESTORE.md
-KEYS_DIR=/etc/opsx/recovery-keys
+OLD_README=/usr/local/lib/opsx/README-RESTORE.md  # from agents before 0.4.1 (package restores were retired)
 CONF=/etc/opsx/recovery.conf
 STATE=/var/lib/opsx-recover
 SUDOERS=/etc/sudoers.d/opsx-recover
@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
     --deny) path_ok "${2:-}" "--deny"; DENY+=("$2"); shift 2 ;;
     --ssh-key) SSH_KEY="${2:-}"; shift 2 ;;
     --signing-key) SIGNING_KEY="${2:-}"; case "$SIGNING_KEY" in *[!A-Za-z0-9+/=]*|"") die "--signing-key must be base64 (OpsX shows it)" ;; esac; shift 2 ;;
-    --store) case "${2:-}" in folder:/*|https://*|http://*|s3:[a-z0-9]*) ;; *) die "--store is folder:/path, an http(s) address or s3:<bucket>" ;; esac
+    --store) case "${2:-}" in s3:[a-z0-9]*) ;; folder:/*|https://*|http://*) say "skipped --store $2: package stores were retired; backups go to S3"; shift 2; continue ;; *) die "--store is s3:<bucket>" ;; esac
              case "${2:-}" in *,*|*" "*|*\"*|*\'*|*\$*|*\`*) die "--store has characters that aren't allowed" ;; esac; STORES+=("$2"); shift 2 ;;
     --no-tools) TOOLS=0; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -56,8 +56,7 @@ if [ "$UNINSTALL" = 1 ]; then
   echo "Removing the OpsX recovery agent from $(uname -n)…"
   [ -e "$AGENT_DST" ] && rm -f "$AGENT_DST" && say "removed $AGENT_DST"
   [ -e "$HELPER_DST" ] && rm -f "$HELPER_DST" && say "removed $HELPER_DST"
-  rm -f "$README_DST"
-  say "$KEYS_DIR is kept if it exists (recovery keys are yours to remove)"
+  rm -f "$OLD_README"
   [ -e "$CONF" ] && mv "$CONF" "$CONF.bak-$STAMP" && say "moved $CONF to $CONF.bak-$STAMP"
   [ -e "$SUDOERS" ] && rm -f "$SUDOERS" && say "removed $SUDOERS"
   if id "$USER_NAME" >/dev/null 2>&1; then
@@ -70,7 +69,7 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
-for f in opsx-recover recover.py README-RESTORE.md; do [ -r "$HERE/$f" ] || die "$f isn't next to this script. Use the command OpsX shows."; done
+for f in opsx-recover recover.py; do [ -r "$HERE/$f" ] || die "$f isn't next to this script. Use the command OpsX shows."; done
 head -c 300 "$HERE/opsx-recover" | grep -q 'OpsX recovery agent' || die "$HERE/opsx-recover isn't the OpsX recovery agent."
 PY=""
 for p in /usr/bin/python3 /usr/libexec/platform-python /usr/local/bin/python3; do [ -x "$p" ] && { PY="$p"; break; }; done
@@ -80,7 +79,7 @@ for p in /usr/bin/python3 /usr/libexec/platform-python /usr/local/bin/python3; d
 echo "Setting up the OpsX recovery agent on $(uname -n)…"
 
 # ---- Files, scope and state ----------------------------------------------------------------------------------------
-for pair in "opsx-recover:$AGENT_DST:0755" "recover.py:$HELPER_DST:0644" "README-RESTORE.md:$README_DST:0644"; do
+for pair in "opsx-recover:$AGENT_DST:0755" "recover.py:$HELPER_DST:0644"; do
   src="$HERE/${pair%%:*}"; rest="${pair#*:}"; dst="${rest%%:*}"; mode="${rest#*:}"
   install -d -o root -g root -m 0755 "$(dirname "$dst")"
   if ! cmp -s "$src" "$dst" 2>/dev/null; then
@@ -92,12 +91,14 @@ for pair in "opsx-recover:$AGENT_DST:0755" "recover.py:$HELPER_DST:0644" "README
   fi
 done
 install -d -o root -g root -m 0700 "$STATE"
-install -d -o root -g root -m 0700 "$KEYS_DIR"
+[ -e "$OLD_README" ] && rm -f "$OLD_README" && say "removed $OLD_README (package restores were retired)"
 # Kept from the current settings when not given again (an update must not switch exports off).
 old() { grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
 [ -n "$SIGNING_KEY" ] || SIGNING_KEY=$(old SIGNING_KEY)
 STORES_LINE=$(IFS=,; echo "${STORES[*]:-}")
-[ -n "$STORES_LINE" ] || STORES_LINE=$(old STORES)
+# Kept when not given again: only its S3 buckets (package stores were retired).
+[ -n "$STORES_LINE" ] || STORES_LINE=$(old STORES | tr ',' '\n' | grep '^s3:' | paste -sd, - || true)
+S3_ENDPOINT=$(old S3_ENDPOINT)
 join() { local IFS=:; echo "$*"; }
 [ ${#ROOTS[@]} -gt 0 ] || ROOTS=(/)
 install -d -o root -g root -m 0755 /etc/opsx
@@ -109,7 +110,7 @@ tmp=$(mktemp /etc/opsx/.recovery.conf.XXXXXX)
   echo "DENY=$(join "${DENY[@]:-}")"
   echo "SIGNING_KEY=$SIGNING_KEY"
   echo "STORES=$STORES_LINE"
-  echo "KEYS_DIR=$KEYS_DIR"
+  [ -z "$S3_ENDPOINT" ] || echo "S3_ENDPOINT=$S3_ENDPOINT"
 } > "$tmp"
 if ! cmp -s <(grep -v '^#' "$tmp") <(grep -v '^#' "$CONF" 2>/dev/null); then
   keep "$CONF"
@@ -152,17 +153,17 @@ echo "Checking…"
 out=$("$AGENT_DST" info e30 2>&1 || true)
 case "$out" in OPSXRC1\ *) say "agent answers: ok" ;; *) die "the agent didn't answer as expected: $(echo "$out" | head -3 | tr '\n' ' ')" ;; esac
 if "$AGENT_DST" 'rm -rf /' >/dev/null 2>&1; then die "the agent accepted a request it must refuse. Remove it (--uninstall) and report this."; fi
-if "$AGENT_DST" start e30 >/dev/null 2>&1; then die "the agent accepted an export without a signed plan. Remove it (--uninstall) and report this."; fi
+if "$AGENT_DST" start e30 >/dev/null 2>&1; then die "the agent accepted a backup without a signed plan. Remove it (--uninstall) and report this."; fi
 say "agent refuses anything else: ok"
-for t in age zstd openssl; do
+for t in openssl; do
   command -v "$t" >/dev/null && continue
   if [ "$TOOLS" = 1 ]; then
     if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$t" >/dev/null 2>&1 || true
     elif command -v dnf >/dev/null; then dnf install -y -q "$t" >/dev/null 2>&1 || true; fi
   fi
-  command -v "$t" >/dev/null && say "installed $t from the system repositories" || say "note: $t isn't installed; exports and restores need it (apt/dnf install $t)"
+  command -v "$t" >/dev/null && say "installed $t from the system repositories" || say "note: $t isn't installed; backups need it (apt/dnf install $t)"
 done
-[ -n "$SIGNING_KEY" ] && say "exports: enabled (plans must be signed by OpsX)" || say "exports: off until the installer gets --signing-key (OpsX shows the command)"
+[ -n "$SIGNING_KEY" ] && say "backups: enabled (plans must be signed by OpsX)" || say "backups: off until the installer gets --signing-key (OpsX shows the command)"
 
 iid=""
 if t=$(curl -fsS -m 1 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null); then
