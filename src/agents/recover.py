@@ -30,6 +30,8 @@ BUDGET = 22000  # characters; SSM keeps 24,000 of stdout
 PAGE_BYTES = 11000  # compressed inventory bytes per "inventory" answer
 CONF = "/etc/opsx/recovery.conf"
 STATE = "/var/lib/opsx-recover"
+# Packages kept on this server (OpsX's "Keep on the server"): always an allowed store, root-only, and never captured itself.
+LOCAL_EXPORTS = STATE + "/exports"
 if os.environ.get("OPSX_RECOVER_TEST") == "1":  # local tests only; the wrapper starts Python with an empty environment
     CONF = os.environ.get("OPSX_RECOVER_CONF", CONF)
     STATE = os.environ.get("OPSX_RECOVER_STATE", STATE)
@@ -1138,6 +1140,8 @@ def allowed_stores(conf):
 
 def store_allowed(conf, store):
     allowed = allowed_stores(conf)
+    if store.get("kind") == "folder" and under(os.path.normpath(str(store.get("path") or "")), LOCAL_EXPORTS):
+        return None
     if not allowed:
         return "recovery.conf allows no store (STORES): reinstall the agent with --store"
     if store.get("kind") == "folder":
@@ -1181,7 +1185,10 @@ def check_plan(plan, job, kind, conf):
         fail("the plan expired at %s; ask OpsX for a new one" % plan.get("expiresAt"), "refused")
     if kind == "export":
         r = plan.get("recipients")
-        if not isinstance(r, list) or not r or not all(isinstance(x, str) and re.match(r"^age1[0-9a-z]{58}$", x) for x in r):
+        if plan.get("encryption") == "none":
+            if r or any(c.get("secrets") for c in plan.get("components") or []) or any(x.get("included") for x in plan.get("secrets") or []):
+                fail("an unencrypted plan may hold no recipients and no secret", "refused")
+        elif not isinstance(r, list) or not r or not all(isinstance(x, str) and re.match(r"^age1[0-9a-z]{58}$", x) for x in r):
             fail("the plan has no valid age recipients", "refused")
         why = store_allowed(conf, plan.get("store") or {})
         if why:
@@ -1258,6 +1265,8 @@ def preflight(plan, conf, kind):
     store = plan.get("store") if kind == "export" else plan.get("source")
     if (store or {}).get("kind") == "folder":
         p = store["path"]
+        if kind == "export" and under(os.path.normpath(p), LOCAL_EXPORTS):
+            os.makedirs(p, mode=0o700, exist_ok=True)  # the server's own folder is made when first used
         ok = os.path.isdir(p) and os.access(p, os.W_OK if kind == "export" else os.R_OK)
         res.append({"name": "store folder %s" % p, "ok": ok, "detail": "" if ok else "missing or not writable"})
         if ok and kind == "export" and plan.get("estimateBytes"):
@@ -1557,6 +1566,20 @@ def finish_check(checker, check):
     return res
 
 
+class Plain:
+    """Stands in for age in an unencrypted lab package: the same stdin/wait/stderr, written as it is."""
+
+    def __init__(self, path):
+        self.stdin = open(path, "wb")
+        self.stderr = None
+
+    def wait(self):
+        return 0
+
+    def kill(self):
+        pass
+
+
 class Runner:
     def __init__(self, job, plan, conf):
         self.job, self.plan, self.conf = job, plan, conf
@@ -1564,6 +1587,7 @@ class Runner:
         self.staging = jdir(job, "staging")
         os.makedirs(self.staging, mode=0o700, exist_ok=True)
         self.recipients = plan["recipients"]
+        self.suffix = ".age" if self.recipients else ""
         self.part_bytes = int(plan["partBytes"])
         self.rate = int(plan.get("rateLimit") or self.conf.get("RATE_LIMIT") or 0)
         self.done = read_json(jdir(job, "done.json"), {"streams": {}}) or {"streams": {}}
@@ -1617,12 +1641,15 @@ class Runner:
         parts, total, idx = [], 0, 0
         while True:
             self.check_cancel(src_procs)
-            name = "parts/%s/%s.%04d.age" % (comp, sname, idx)
-            tmp = os.path.join(self.staging, "%s.%s.%04d.age" % (comp, sname, idx))
-            argv = ["age", "-e"]
-            for r in self.recipients:
-                argv += ["-r", r]
-            enc = subprocess.Popen(argv + ["-o", tmp], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
+            name = "parts/%s/%s.%04d%s" % (comp, sname, idx, self.suffix)
+            tmp = os.path.join(self.staging, "%s.%s.%04d%s" % (comp, sname, idx, self.suffix))
+            if self.recipients:
+                argv = ["age", "-e"]
+                for r in self.recipients:
+                    argv += ["-r", r]
+                enc = subprocess.Popen(argv + ["-o", tmp], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
+            else:
+                enc = Plain(tmp)
             n = 0
             eof = False
             while n < self.part_bytes:
@@ -1918,18 +1945,18 @@ COMPAT = {
     "linux": [("Linux", "Reference only: system settings and users to compare with the new server."), ("Windows", "Not applicable.")],
 }
 READ = {
-    "tar": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d | sudo tar -x -p -C /TARGET",
+    "tar": ("{dec} | zstd -d | sudo tar -x -p -C /TARGET",
             "a tar archive (zstd-compressed): decrypt the parts in order, join them, then `zstd -d` and `tar -xf` (Windows 10+ has tar)"),
-    "docker_volume": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d | sudo tar -x -C <new volume's folder>",
+    "docker_volume": ("{dec} | zstd -d | sudo tar -x -C <new volume's folder>",
                       "a tar of the volume's contents (zstd-compressed)"),
-    "docker_image": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d | docker load", "a `docker save` image archive (zstd-compressed)"),
-    "pg_dump": ("for p in {parts}; do age -d -i KEY \"$p\"; done > database.dump && pg_restore --list database.dump",
+    "docker_image": ("{dec} | zstd -d | docker load", "a `docker save` image archive (zstd-compressed)"),
+    "pg_dump": ("{dec} > database.dump && pg_restore --list database.dump",
                 "a PostgreSQL custom-format dump (pg_restore reads it; not compressed again)"),
-    "pg_globals": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d > roles.sql", "SQL for roles and tablespaces (zstd-compressed)"),
-    "pg_dumpall": ("for p in {parts}; do age -d -i KEY \"$p\"; done | zstd -d > all.sql", "SQL of every database (zstd-compressed)"),
+    "pg_globals": ("{dec} | zstd -d > roles.sql", "SQL for roles and tablespaces (zstd-compressed)"),
+    "pg_dumpall": ("{dec} | zstd -d > all.sql", "SQL of every database (zstd-compressed)"),
 }
 WIN = ("$out = [IO.File]::Create(\"stream.bin\")\n"
-       "foreach ($p in Get-ChildItem {glob} | Sort-Object Name) {{ age -d -i KEY -o \"$($p.FullName).dec\" $p.FullName; $i = [IO.File]::OpenRead(\"$($p.FullName).dec\"); $i.CopyTo($out); $i.Close() }}\n"
+       "foreach ($p in Get-ChildItem {glob} | Sort-Object Name) {{ {win} }}\n"
        "$out.Close()   # then: zstd -d stream.bin -o stream.tar ; tar -xf stream.tar -C D:\\target   (a pg_dump stream is already stream.bin)")
 
 
@@ -1968,14 +1995,24 @@ def platform_items(paths, limit=30000, seconds=30):
     return found, False
 
 
-def app_doc(manifest):
+WIN_AGE = 'age -d -i KEY -o "$($p.FullName).dec" $p.FullName; $i = [IO.File]::OpenRead("$($p.FullName).dec"); $i.CopyTo($out); $i.Close()'
+WIN_PLAIN = '$i = [IO.File]::OpenRead($p.FullName); $i.CopyTo($out); $i.Close()'
+
+
+def app_doc(manifest, encrypted=True):
     src = manifest["source"]
+    sfx = ".age" if encrypted else ""
+    dec = 'for p in {parts}; do age -d -i KEY "$p"; done' if encrypted else "cat {parts}"
     L = ["# %s" % manifest["package"], "",
-         "Made by OpsX on %s from **%s** (%s, %s). Format `opsx-recovery/1`: every part is an age-encrypted file for the recovery keys"
-         " listed in PACKAGE.json. This document is generated from what was captured; nothing in it is guessed." % (
-             manifest["createdAt"], src.get("hostname"), (src.get("os") or {}).get("name"), src.get("arch")), "",
-         "Tools you need anywhere: `age`, `zstd`, `tar` (Linux, macOS and Windows 10+ have them or packages for them). OpsX isn't needed."
-         " In the commands below KEY is your recovery key file (the age identity) and /TARGET is where the files go.", ""]
+         ("Made by OpsX on %s from **%s** (%s, %s). Format `opsx-recovery/1`: " % (manifest["createdAt"], src.get("hostname"), (src.get("os") or {}).get("name"), src.get("arch")))
+         + ("every part is an age-encrypted file for the recovery keys listed in PACKAGE.json." if encrypted else
+            "**NOT ENCRYPTED** (a lab export an admin authorized): anyone with these files can read everything in them. Keep them"
+            " off shared drives, and delete them when you are done.")
+         + " This document is generated from what was captured; nothing in it is guessed.", "",
+         ("Tools you need anywhere: `age`, `zstd`, `tar` (Linux, macOS and Windows 10+ have them or packages for them). OpsX isn't needed."
+          " In the commands below KEY is your recovery key file (the age identity) and /TARGET is where the files go." if encrypted else
+          "Tools you need anywhere: `zstd` and `tar` (Linux, macOS and Windows 10+ have them or packages for them). OpsX isn't needed."
+          " In the commands below /TARGET is where the files go; the parts of a stream are joined in order."), ""]
     for e in manifest["components"]:
         r = e.get("restore") or {}
         L += ["## %s (%s)" % (e["name"], e["adapter"]), ""]
@@ -2002,10 +2039,10 @@ def app_doc(manifest):
         L += ["", "**Contents and how to read them**", ""]
         for s in e["streams"]:
             how = READ.get(s["kind"], READ["tar"])
-            glob = "\"parts/%s/%s\".*.age" % (e["name"], s["name"])
-            L.append("- `%s`: %s, %d part(s). Linux: `%s`" % (s["name"], how[1], len(s["parts"]), how[0].format(parts=glob)))
+            glob = "\"parts/%s/%s\".[0-9]*%s" % (e["name"], s["name"], sfx)
+            L.append("- `%s`: %s, %d part(s). Linux: `%s`" % (s["name"], how[1], len(s["parts"]), how[0].replace("{dec}", dec).format(parts=glob)))
         if e["streams"]:
-            L += ["", "On Windows (PowerShell), per stream:", "", "```", WIN.format(glob="parts\\%s\\<stream>.*.age" % e["name"]), "```"]
+            L += ["", "On Windows (PowerShell), per stream:", "", "```", WIN.format(glob="parts\\%s\\<stream>.*%s" % (e["name"], sfx), win=WIN_AGE if encrypted else WIN_PLAIN), "```"]
         c = e.get("completeness") or {}
         if c.get("checks"):
             L += ["", "**Completeness** (checked when the backup ran): %s" % ("complete" if c.get("ok") else "NOT complete"), ""]
@@ -2034,7 +2071,7 @@ def app_doc(manifest):
         L += ["## Left out on purpose", ""] + ["- `%s`: %s" % (x["path"], x["why"]) for x in ex[:200]] + [""]
     L += ["## Checking the package without OpsX", "", "`sha256sum` each file against PACKAGE.json, or, when the package holds restore/opsx-restore,"
           " `python3 restore/opsx-restore verify . --pubkey restore/opsx-signing-key.pem` (better: the key from your recovery kit;"
-          " the signature proves the package came from your OpsX). Then decrypt with your recovery key as shown above.", ""]
+          " the signature proves the package came from your OpsX). %s" % ("Then decrypt with your recovery key as shown above." if encrypted else "Then unpack as shown above."), ""]
     return "\n".join(L)
 
 
@@ -2053,15 +2090,24 @@ def finish(r, entries):
                 "agentVersion": VERSION, "source": src, "components": entries, "exclusions": plan.get("exclusions") or [],
                 "secrets": plan.get("secrets") or [], "notPortable": plan.get("notPortable") or []}
     blob = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    tmp = os.path.join(r.staging, "manifest.age")
     argv = ["age", "-e"]
     for x in r.recipients:
         argv += ["-r", x]
-    p = subprocess.run(argv + ["-o", tmp], input=blob, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
-    if p.returncode != 0:
-        raise OSError("age failed on the manifest: %s" % p.stderr.decode("utf-8", "replace")[-200:])
-    files.append({"name": "manifest.age", "bytes": os.path.getsize(tmp), "sha256": hash_file(tmp)})
-    r.store.put("manifest.age", tmp)
+
+    def sealed(name, data):
+        """Encrypted for the recovery keys (name.age), or as it is in an unencrypted lab package."""
+        if not r.recipients:
+            r.store.put_bytes(name, data)
+            files.append({"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+            return
+        tmp = os.path.join(r.staging, name + ".age")
+        p = subprocess.run(argv + ["-o", tmp], input=data, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
+        if p.returncode != 0:
+            raise OSError("age failed on %s: %s" % (name, p.stderr.decode("utf-8", "replace")[-200:]))
+        files.append({"name": name + ".age", "bytes": os.path.getsize(tmp), "sha256": hash_file(tmp)})
+        r.store.put(name + ".age", tmp)
+
+    sealed("manifest.json" if not r.recipients else "manifest", blob)
     for src_name, dst in (("opsx-restore", "restore/opsx-restore"), ("README-RESTORE.md", "README-RESTORE.md")):
         path = os.path.join(LIB, src_name)
         if os.path.isfile(path):
@@ -2074,16 +2120,10 @@ def finish(r, entries):
         files.append({"name": "restore/opsx-signing-key.pem", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
     # The engineer's documentation of this package: contents, formats, versions, dependencies, platform-specific items and
     # compatibility. Encrypted like the data (it names paths and versions).
-    doc = app_doc(manifest).encode("utf-8")
-    tmp = os.path.join(r.staging, "APPLICATION.md.age")
-    p = subprocess.run(argv + ["-o", tmp], input=doc, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=RUN_ENV)
-    if p.returncode != 0:
-        raise OSError("age failed on APPLICATION.md: %s" % p.stderr.decode("utf-8", "replace")[-200:])
-    files.append({"name": "APPLICATION.md.age", "bytes": os.path.getsize(tmp), "sha256": hash_file(tmp)})
-    r.store.put("APPLICATION.md.age", tmp)
+    sealed("APPLICATION.md", app_doc(manifest, bool(r.recipients)).encode("utf-8"))
     failed = [e["name"] for e in entries if not (e.get("completeness") or {}).get("ok", bool(e["streams"])) and e["adapter"] != "linux"]
     index = {"format": "opsx-recovery/1", "package": plan["package"], "id": plan["job"], "createdAt": manifest["createdAt"], "server": plan.get("serverName") or facts["hostname"],
-             "agentVersion": VERSION, "restoreMinVersion": "1.0.0", "recipients": plan.get("keyFingerprints") or [], "encryption": "age-encryption.org/v1",
+             "agentVersion": VERSION, "restoreMinVersion": "1.0.0", "recipients": plan.get("keyFingerprints") or [], "encryption": "age-encryption.org/v1" if r.recipients else "none",
              "compression": "zstd", "partBytes": r.part_bytes, "state": "incomplete" if failed else "complete", "failed": failed,
              "signingKeyId": plan.get("signingKeyId"), "application": plan.get("application"),
              "components": [{"name": e["name"], "adapter": e["adapter"], "bytes": e["bytes"], "version": (e.get("restore") or {}).get("version"),
