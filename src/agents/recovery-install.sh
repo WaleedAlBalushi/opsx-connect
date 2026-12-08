@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
     --deny) path_ok "${2:-}" "--deny"; DENY+=("$2"); shift 2 ;;
     --ssh-key) SSH_KEY="${2:-}"; shift 2 ;;
     --signing-key) SIGNING_KEY="${2:-}"; case "$SIGNING_KEY" in *[!A-Za-z0-9+/=]*|"") die "--signing-key must be base64 (OpsX shows it)" ;; esac; shift 2 ;;
-    --store) case "${2:-}" in folder:/*|https://*|http://*) ;; *) die "--store is folder:/path or an http(s) address" ;; esac
+    --store) case "${2:-}" in folder:/*|https://*|http://*|s3:[a-z0-9]*) ;; *) die "--store is folder:/path, an http(s) address or s3:<bucket>" ;; esac
              case "${2:-}" in *,*|*" "*|*\"*|*\'*|*\$*|*\`*) die "--store has characters that aren't allowed" ;; esac; STORES+=("$2"); shift 2 ;;
     --no-tools) TOOLS=0; shift ;;
     --uninstall) UNINSTALL=1; shift ;;

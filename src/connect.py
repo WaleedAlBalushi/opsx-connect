@@ -58,7 +58,7 @@ SSM_POLICY = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 
 # The recovery agent learns OpsX's plan-signing key and where it may send packages (exports run only signed plans).
 REC_ARGS = (["--signing-key", P["sign"]] if re.match(r"^[A-Za-z0-9+/=]{40,200}$", P.get("sign") or "") else []) + [
-    x for s in P.get("stores", []) if re.match(r"^(folder:/[A-Za-z0-9_./@+-]{1,200}|https?://[A-Za-z0-9.\-:\[\]]{1,200})$", s) for x in ("--store", s)]
+    x for s in P.get("stores", []) if re.match(r"^(folder:/[A-Za-z0-9_./@+-]{1,200}|https?://[A-Za-z0-9.\-:\[\]]{1,200}|s3:[a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$", s) for x in ("--store", s)]
 
 # Each installer: its files, how it's run (inside a folder holding them, as root), and what proves it's there.
 GROUPS = ['G=""', 'for g in adm splunk; do getent group "$g" >/dev/null && G="$G --group $g"; done']
