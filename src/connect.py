@@ -451,6 +451,14 @@ STORAGE_ROLES = ("roles OpsXBackupWriter (a server's backups: its own folder, no
                  "OpsXBackupMaintainer (OpsX's upkeep), OpsX's right to use them, a bucket policy (HTTPS only; only OpsXBackupMaintainer deletes backup data)")
 
 
+def rule_key(r):
+    """What makes a lifecycle rule OpsX's: AWS may return it in another shape than it was sent (an empty filter, an old
+    top-level Prefix), so only these values are compared."""
+    f = r.get("Filter") or {}
+    return (str(r.get("ID")), r.get("Status"), f.get("Prefix", r.get("Prefix", "")) or "",
+            (r.get("Expiration") or {}).get("Days"), (r.get("AbortIncompleteMultipartUpload") or {}).get("DaysAfterInitiation"))
+
+
 def backup_template_path():
     return str(HERE / "agents" / "backup-storage.yaml")
 
@@ -518,7 +526,7 @@ def storage_plan(a, principal, change):
         return s
     rules = (aws(["s3api", "get-bucket-lifecycle-configuration", "--bucket", bucket], allow="NoSuchLifecycleConfiguration") or {}).get("Rules", [])
     theirs = [r for r in rules if not str(r.get("ID", "")).startswith("opsx-")]
-    if sorted((r for r in rules if r not in theirs), key=lambda r: r["ID"]) != sorted(BACKUP_RULES, key=lambda r: r["ID"]):
+    if sorted(map(rule_key, (r for r in rules if r not in theirs))) != sorted(map(rule_key, BACKUP_RULES)):
         s["rules"] = theirs + BACKUP_RULES
     st = backup_stack(region)
     if st and principal:
@@ -543,11 +551,15 @@ def storage_plan(a, principal, change):
 def deletion_check(bucket):
     """Deletion protection, proven with the person's own sign-in: AWS must refuse to delete backup data for anyone but
     OpsX's upkeep role. The probe object stays; OpsX's storage test removes it."""
-    for n in range(4):  # a new bucket policy takes a few seconds to be in force everywhere
-        aws(["s3api", "put-object", "--bucket", bucket, "--key", PROBE, "--body", "/dev/null"])
-        if aws(["s3api", "delete-object", "--bucket", bucket, "--key", PROBE], allow="AccessDenied") is None:
-            return True, "bucket %s is ready: AWS refused to delete backup data with your own sign-in, as it should. OpsX now tests roles, customer isolation and Restic by itself." % bucket
-        pause(5)
+    # The AWS CLI takes --body only as a path to a regular file (not /dev/null).
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as body:
+        body.write("OpsX deletion check: AWS must refuse to delete this for anyone but OpsXBackupMaintainer.\n")
+        body.flush()
+        for n in range(4):  # a new bucket policy takes a few seconds to be in force everywhere
+            aws(["s3api", "put-object", "--bucket", bucket, "--key", PROBE, "--body", body.name])
+            if aws(["s3api", "delete-object", "--bucket", bucket, "--key", PROBE], allow="AccessDenied") is None:
+                return True, "bucket %s is ready: AWS refused to delete backup data with your own sign-in, as it should. OpsX now tests roles, customer isolation and Restic by itself." % bucket
+            pause(5)
     return False, "AWS let your own sign-in delete %s, so the bucket policy isn't in force. Run this again; if it repeats, look at stack %s." % (PROBE, BACKUP_STACK)
 
 
