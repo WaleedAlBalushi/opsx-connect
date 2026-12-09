@@ -17,6 +17,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -25,7 +26,7 @@ import tempfile
 import time
 import zlib
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 MARK = "OPSXRC1 "
 BUDGET = 22000  # characters; SSM keeps 24,000 of stdout
 PAGE_BYTES = 11000  # compressed inventory bytes per "inventory" answer
@@ -108,7 +109,7 @@ def under(p, base):
 
 # ---- Running read-only commands (never through a shell) -----------------------------------------------------------
 
-def run(argv, timeout=20, as_user=None):
+def run(argv, timeout=20, as_user=None, env_extra=None):
     """(returncode, stdout) or (None, why). Never a shell; an optional user to run as (root only)."""
     exe = shutil.which(argv[0], path=RUN_ENV["PATH"]) if not argv[0].startswith("/") else argv[0]
     if not exe or not os.access(exe, os.X_OK):
@@ -126,7 +127,7 @@ def run(argv, timeout=20, as_user=None):
             os.setgroups(os.getgrouplist(pw.pw_name, pw.pw_gid))
             os.setgid(pw.pw_gid)
             os.setuid(pw.pw_uid)
-    env = dict(RUN_ENV)
+    env = dict(RUN_ENV, **(env_extra or {}))
     if as_user:
         env["HOME"] = pwd.getpwnam(as_user).pw_dir
     try:
@@ -395,6 +396,9 @@ def listening():
     return res[:200]
 
 
+# OpsX's own plumbing on a server: its agents, their users, settings and state. Never offered or backed up as data.
+OPSX_SELF = re.compile(r"/usr/local/lib/opsx/|/usr/local/bin/opsx-|opsx-recover|opsx-fsread|opsx-splunkc")
+OPSX_PLUMBING = ["/usr/local/lib/opsx", "/usr/local/bin/opsx-*", "/home/opsx-*", "/etc/opsx", "/var/lib/opsx-recover", "/var/lib/opsx-restore"]
 SECRET_ARG = re.compile(r"(pass|secret|token|key|credential|auth)", re.I)
 
 
@@ -428,12 +432,19 @@ def process_facts(procs, listen):
             ports.setdefault(l["pid"], set()).add("%s/%s" % (l["port"], l["proto"]))
     by_exe = {}
     for p in procs:
-        argv0 = (p.get("argv") or [""])[0]
-        exe = p.get("exe") or (argv0 if argv0.startswith("/") else None)
+        argv = p.get("argv") or [""]
+        exe = p.get("exe") or (argv[0] if argv[0].startswith("/") else None)
+        exe = exe[:-10] if exe and exe.endswith(" (deleted)") else exe  # an upgraded package's program still running
+        joined = " ".join(argv)
         if not exe or exe.startswith(("/usr/lib/systemd/", "/lib/systemd/")) or os.path.basename(exe) in (
-                "bash", "sh", "dash", "zsh", "sudo", "su", "sshd", "agetty", "login", "python3", "sleep", "ps", "systemd", "cron", "crond", "dbus-daemon",
-                "tar", "restic", "ss") or "/opsx-recover/" in exe:
+                "bash", "sh", "dash", "zsh", "sudo", "su", "sshd", "agetty", "login", "sleep", "ps", "systemd", "cron", "crond", "dbus-daemon",
+                "tar", "restic", "ss", "timeout", "nice", "env") or "/opsx-recover/" in exe or OPSX_SELF.search(joined):
             continue
+        # An interpreter (python, node, java, perl, ruby) stands for the script it runs.
+        if re.search(r"/(python[0-9.]*|node|java|perl|ruby|php[0-9.]*)$", exe):
+            script = next((a for a in argv[1:] if a.startswith("/") and not a.startswith("-")), None)
+            if script:
+                exe = "%s %s" % (exe, script)
         stat_line = read_text("/proc/%d/stat" % p["pid"], 2000) or ""
         try:
             ppid = int(stat_line.rsplit(")", 1)[1].split()[1])
@@ -450,7 +461,7 @@ def process_facts(procs, listen):
             cwd = os.readlink("/proc/%d/cwd" % p["pid"])
         except OSError:
             cwd = None
-        e = by_exe.setdefault(exe, {"exe": exe, "name": os.path.basename(exe), "argv": clean_argv(p.get("argv") or []), "user": user_of(p["uid"]),
+        e = by_exe.setdefault(exe, {"exe": exe, "name": os.path.basename(exe.split(" ")[-1]), "argv": clean_argv(p.get("argv") or []), "user": user_of(p["uid"]),
                                     "cwd": cwd, "unit": unit, "pids": 0, "ports": set()})
         e["pids"] += 1
         e["ports"] |= ports.get(p["pid"], set())
@@ -663,6 +674,47 @@ def detect_splunk(procs, secrets, measure_queue):
         app["hotBuckets"] = hot
         apps.append(app)
     return apps
+
+
+def pgpass_files(data_dir, home, owner):
+    """Password files that belong to an application's own PostgreSQL (Splunk 10 keeps one next to its data)."""
+    c = [os.path.join(os.path.dirname(data_dir), ".pgpass"), os.path.join(os.path.dirname(os.path.dirname(data_dir)), ".pgpass")]
+    if home:
+        c.append(os.path.join(home, "var", "packages", "data", "postgres", ".pgpass"))
+    try:
+        c.append(os.path.join(pwd.getpwnam(owner).pw_dir, ".pgpass"))
+    except (KeyError, TypeError):
+        pass
+    return [x for i, x in enumerate(c) if os.path.isfile(x) and x not in c[:i]]
+
+
+def pg_login(b, home):
+    """How to log in to an application's own PostgreSQL as its owner: its socket or 127.0.0.1, users named in its own
+    .pgpass (the password stays in that file: libpq reads it through PGPASSFILE, the agent never does), then the usual
+    roles. Returns {ok, user, conn, env, why}."""
+    psql = os.path.join(b["binDir"], "psql")
+    files = pgpass_files(b.get("dataDir") or "", home, b.get("owner"))
+    users = []
+    for f in files:
+        for line in (read_text(f, 20000) or "").splitlines():
+            parts = line.split(":")
+            if len(parts) >= 5 and not line.startswith("#") and parts[3] and parts[3] != "*" and parts[3] not in users:
+                users.append(parts[3])
+    users += [u for u in (b.get("owner"), "postgres", "splunk") if u and u not in users]
+    hosts = [b["socketDir"], "127.0.0.1", "localhost"]
+    why = ""
+    for f in files or [None]:
+        env = {"PGCONNECT_TIMEOUT": "5"}
+        if f:
+            env["PGPASSFILE"] = f
+        for u in users:
+            for h in hosts:
+                conn = ["-h", h, "-p", str(b["port"])]
+                rc, txt = run([psql, "-X", "-At", "-w"] + conn + ["-U", u, "-d", "postgres", "-c", "select 1"], 20, as_user=b.get("owner"), env_extra=env)
+                if rc == 0:
+                    return {"ok": True, "user": u, "conn": conn, "env": env, "via": f}
+                why = (txt or "").strip().splitlines()[-1][-200:] if (txt or "").strip() else why
+    return {"ok": False, "why": why or "no password file and no local login", "tried": users[:6]}
 
 
 def find_tool_dir(home, tool, depth=5, also=()):
@@ -904,7 +956,7 @@ def candidate_folders(claimed, measure_queue):
     res = []
 
     def add(path, why, priority=3):
-        if any(under(path, c) for c in claimed):
+        if any(under(path, c) for c in claimed) or os.path.basename(path).startswith("opsx-") or path in ("/opt/containerd",):
             return
         inside = [c for c in claimed if under(c, path)]
         res.append({"path": path, "why": why, "contains": inside[:10]})
@@ -1638,6 +1690,25 @@ def restic_env(job, plan, cred):
                 AWS_DEFAULT_REGION=(secret.get("aws") or {}).get("region") or "us-east-1")
 
 
+def stop_leftovers(exe, job_tag):
+    """Restic processes an interrupted run of this job left behind (orphans of a killed agent) are stopped before the run
+    resumes: else they keep uploading next to it and hold the repository's lock."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                argv = f.read().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        if argv and argv[0] == exe and job_tag in argv:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
+    time.sleep(1)
+
+
 class S3Store:
     """put/put_bytes like the other stores, each as one Restic snapshot of a single file (stdin)."""
 
@@ -1647,6 +1718,7 @@ class S3Store:
         self.env = restic_env(job, plan, cred)
         self.tags = ["opsx-job=%s" % plan["job"]] + (["opsx-app=%s" % plan["appSlug"]] if plan.get("appSlug") else []) + (["opsx-type=%s" % plan["backupType"]] if plan.get("backupType") else [])
         self.snapshots = {}
+        stop_leftovers(self.exe, self.tags[0])
         # Stale locks only (a killed backup's on this host, or older than 30 min); a live backup's lock stays.
         subprocess.run([self.exe, "unlock"], env=self.env, cwd="/", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
 
@@ -1715,11 +1787,11 @@ class Cancelled(Exception):
     pass
 
 
-def popen(argv, user=None, stdin=None):
+def popen(argv, user=None, stdin=None, env_extra=None):
     exe = shutil.which(argv[0], path=RUN_ENV["PATH"]) if not argv[0].startswith("/") else argv[0]
     if not exe:
         raise OSError("%s isn't installed" % argv[0])
-    pre, env = None, dict(RUN_ENV)
+    pre, env = None, dict(RUN_ENV, **(env_extra or {}))
     if user and user != "root":
         pw = pwd.getpwnam(user)
         env["HOME"] = pw.pw_dir
@@ -1907,31 +1979,83 @@ class Runner:
     def zstd(self, procs):
         return procs  # Restic compresses; a compressed stream wouldn't deduplicate
 
-    def tar(self, comp, sname, paths, excludes, newer=None, cwd="/", extra=()):
-        rel = [os.path.relpath(p, cwd) if p.startswith("/") else p for p in paths if os.path.lexists(os.path.join(cwd, p))]
-        if not rel:
+    def files(self, comp, sname, paths, excludes, patterns=(), kind="files", meta=None):
+        """Folders and files read by Restic itself into one snapshot. Unchanged files (same size, time and inode as in the
+        last snapshot of the same paths) aren't read again, so a daily backup of a large, mostly unchanged tree reads only
+        what changed; each file can be restored on its own. Files Restic couldn't read are named, never skipped silently.
+        A part that finished before (a resumed job) isn't sent again."""
+        key = "%s/%s" % (comp, sname)
+        prev = self.done["streams"].get(key)
+        if prev and prev.get("complete"):
+            return prev
+        paths = collapse(p for p in paths if os.path.lexists(p))
+        if not paths:
             return None
-        argv = ["tar", "-c", "--posix", "--sparse", "--warning=no-file-changed", "--warning=no-file-removed", "-f", "-", "-C", cwd]
-        rc, h = run(["tar", "--help"], 10)
-        if "--acls" in (h or ""):
-            argv[2:2] = ["--xattrs", "--xattrs-include=*", "--acls"]
-        if "--sort" in (h or ""):
-            # The same files give the same bytes (Restic then stores nothing again): a fixed order, and no access or change
-            # times, which reading the files itself would change.
-            argv[2:2] = ["--sort=name", "--pax-option=delete=atime,delete=ctime"]
-        # Absolute exclusions match from the archive's root only (a folder named "proc" deeper down stays in);
-        # name patterns such as hot_* match anywhere.
-        absolute = sorted({os.path.relpath(e, cwd) for e in excludes if e.startswith("/") and under(e, cwd) and e != cwd})
-        if absolute:
-            argv += ["--anchored"] + ["--exclude=%s" % e for e in absolute] + ["--no-anchored"]
-        argv += list(extra)
-        if newer:
-            argv.append("--newer-mtime=@%d" % int(newer))
-        argv += ["--"] + rel
-        return self.stream(comp, sname, [popen(argv)], None, {"kind": "tar"}, check=TAR_CHECK)
+        st = self.store
+        argv = [st.exe, "backup", "--json", "--host", st.plan.get("host") or socket.gethostname()]
+        for t in st.tags + ["opsx-part=%s.%s" % (comp, sname)]:
+            argv += ["--tag", t]
+        for e in excludes:
+            if not any(under(p, e) for p in paths if "*" not in e):  # never exclude what was asked for
+                argv += ["--exclude", e]
+        for pat in patterns:
+            argv += ["--exclude", pat]
+        if self.rate:
+            argv += ["--limit-upload", str(max(1, int(self.rate) // 1024))]
+        argv += ["--"] + paths
+        err_f = tempfile.TemporaryFile()
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err_f, env=st.env, cwd="/")
+        summary, errors, done, last = None, [], 0, time.time()
+        for line in p.stdout:
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            mt = j.get("message_type")
+            if mt == "status":
+                done = j.get("bytes_done") or done
+                if time.time() - last > 5:
+                    last = time.time()
+                    self.check_cancel([p])
+                    set_state(self.job, component=comp, stream=sname, bytesIn=self.bytes_in + done, rate=int((self.bytes_in + done) / max(1.0, time.time() - self.t0)),
+                              filesDone=j.get("files_done"), filesTotal=j.get("total_files"), bytesTotal=j.get("total_bytes"))
+            elif mt == "error":
+                if len(errors) < 50:
+                    errors.append({"item": j.get("item"), "error": ((j.get("error") or {}).get("message") or "")[:200], "during": j.get("during")})
+            elif mt == "summary":
+                summary = j
+        rc = p.wait()
+        err_f.seek(0)
+        err = err_f.read().decode("utf-8", "replace").strip()
+        if rc not in (0, 3) or not summary:  # 3: the snapshot was made, but some files couldn't be read
+            raise OSError("restic couldn't back up %s (exit %s): %s" % (", ".join(paths)[:200], rc, err[-300:] or "no message"))
+        if rc == 3 and not errors:
+            errors.append({"item": None, "error": err[-200:] or "some files couldn't be read", "during": "archival"})
+        total = summary.get("total_bytes_processed", 0)
+        self.bytes_in += total
+        ch = {k: summary.get(k, 0) for k in ("files_new", "files_changed", "files_unmodified")}
+        entry = {"name": sname, "kind": kind, "compression": "restic", "bytes": total, "files": summary.get("total_files_processed", 0), "sha256": None,
+                 "file": "%s.%s" % (comp, sname), "snapshot": summary.get("snapshot_id"), "dataAdded": summary.get("data_added", 0), "paths": paths,
+                 "changes": ch, "meta": dict(meta or {}), "complete": True, "errors": errors, "warnings": []}
+        entry["check"] = {"ok": not errors, "detail": "%d file(s): %d new, %d changed, %d unchanged (not read again)" % (
+            entry["files"], ch["files_new"], ch["files_changed"], ch["files_unmodified"]) if not errors else "%d item(s) couldn't be read: %s" % (
+            len(errors), "; ".join("%s (%s)" % (x["item"], x["error"]) for x in errors[:5]))}
+        self.done["streams"][key] = entry
+        write_json(jdir(self.job, "done.json"), self.done)
+        self.progress(comp, sname)
+        return entry
 
 def excludes_for(plan, conf, extra=()):
-    return sorted(set(conf["DENY"]) | {STATE, "/var/lib/opsx-restore"} | set(plan.get("exclude") or []) | set(extra))
+    return sorted(set(conf["DENY"]) | {STATE} | set(OPSX_PLUMBING) | set(plan.get("exclude") or []) | set(extra))
+
+
+def collapse(paths):
+    """Paths without the ones already inside another (Restic would read them twice)."""
+    res = []
+    for p in sorted({os.path.normpath(x) for x in paths}):
+        if not any(under(p, k) for k in res):
+            res.append(p)
+    return res
 
 
 def capture(r, comp, phase):
@@ -1949,12 +2073,12 @@ def capture(r, comp, phase):
             entry["warnings"] += s.pop("warnings", [])
 
     if ad in ("files", "wazuh"):
-        add(r.tar(name, "tar", comp["paths"], ex))
-        entry["counts"] = count_entries(comp["paths"], ex)
+        add(r.files(name, "files", comp["paths"], ex))
     elif ad == "linux":
         paths = [p for p in (comp.get("paths") or LINUX_PATHS) if os.path.lexists(p)]
         entry["paths"] = paths
-        add(r.tar(name, "tar", paths, ex))
+        entry["paths"] = paths
+        add(r.files(name, "settings", paths, ex))
         users, groups = users_groups(set(comp.get("users") or []))
         for u in users:
             try:
@@ -1995,25 +2119,20 @@ def capture(r, comp, phase):
         entry["consistency"] = "application (one transaction for InnoDB)"
     elif ad == "docker":
         if comp.get("paths"):
-            add(r.tar(name, "compose", comp["paths"], ex))
+            add(r.files(name, "compose", comp["paths"], ex))
         if comp.get("binds"):  # host folders mounted into the containers (their data lives there, not in a volume)
-            add(r.tar(name, "binds", comp["binds"], ex))
+            add(r.files(name, "binds", comp["binds"], ex))
         for v in comp.get("volumes") or []:
             mp = v["mountpoint"]
             if os.path.isdir(mp):
-                s = r.tar(name, "vol-" + re.sub(r"[^A-Za-z0-9_.-]", "_", v["name"]), ["."], [], cwd=mp)
-                if s:
-                    s["kind"] = "docker_volume"
-                    s["meta"] = {"volume": v["name"]}
-                    add(s)
+                add(r.files(name, "vol-" + re.sub(r"[^A-Za-z0-9_.-]", "_", v["name"]), [mp], [], kind="docker_volume", meta={"volume": v["name"]}))
         for im in comp.get("localImages") or []:
             ref = (im.get("tags") or [im["id"]])[0]
             add(r.stream(name, "img-" + re.sub(r"[^A-Za-z0-9_.-]", "_", ref)[:60], r.zstd([popen(["docker", "image", "save", ref])]), "zstd", {"kind": "docker_image", "ref": ref}, check=ZSTD_CHECK))
         entry["restore"] = {"projects": comp.get("projects") or [], "volumes": [v["name"] for v in comp.get("volumes") or []],
                             "localImages": comp.get("localImages") or [], "registryImages": comp.get("registryImages") or []}
-        entry["counts"] = count_entries(comp.get("paths") or [], ex)
     elif ad == "opsx":
-        add(r.tar(name, "deploy", comp["paths"], ex))
+        add(r.files(name, "deploy", comp["paths"], ex))
         if comp.get("dbContainer"):
             add(r.stream(name, "db-opsx", [popen(["docker", "exec", comp["dbContainer"], "pg_dump", "-U", comp.get("dbUser") or "opsx", "-d", comp.get("dbName") or "opsx", "-Fc"])],
                          None, {"kind": "pg_dump", "database": comp.get("dbName") or "opsx"}, check=PG_LIST_CHECK))
@@ -2022,8 +2141,7 @@ def capture(r, comp, phase):
     elif ad == "splunk":
         mode = comp.get("mode") or "live"
         if phase == 1:
-            extra = ["--exclude=hot_*"] if mode in ("live-no-hot", "two-pass") else []
-            add(r.tar(name, "pass1", comp["paths"], ex, extra=extra))
+            add(r.files(name, "pass1", comp["paths"], ex, patterns=["hot_*"] if mode in ("live-no-hot", "two-pass") else []))
             # Splunk's own PostgreSQL (Splunk 10): a dump with its own pg_dumpall over its socket, as its owner. A failure
             # doesn't stop the backup; the part is reported missing (with the reason) and the backup isn't complete.
             entry["embedded"] = []
@@ -2034,19 +2152,13 @@ def capture(r, comp, phase):
                 if not b.get("binDir") or not b.get("socketDir") or not b.get("port"):
                     res["why"] = "its pg_dumpall, socket or port wasn't found at discovery"
                 else:
-                    conn = ["-h", b["socketDir"], "-p", str(b["port"])]
-                    role, why = None, ""
-                    for cand in [x for x in (b.get("owner"), "postgres", "splunk") if x]:
-                        rc, txt = run([os.path.join(b["binDir"], "psql"), "-X", "-At"] + conn + ["-U", cand, "-d", "postgres", "-c", "select 1"], 20, as_user=b.get("owner"))
-                        if rc == 0:
-                            role = cand
-                            break
-                        why = (txt or "").strip()[-200:]
-                    if not role:
-                        res["why"] = "no local login was accepted (%s)" % why
+                    login = pg_login(b, comp.get("home"))
+                    if not login.get("ok"):
+                        res["why"] = "no login was accepted (%s)" % login.get("why")
                     else:
+                        role, conn, env = login["user"], login["conn"], login["env"]
                         try:
-                            s = r.stream(name, "embedded-postgres", [popen([os.path.join(b["binDir"], "pg_dumpall")] + conn + ["-U", role], user=b.get("owner"))], None,
+                            s = r.stream(name, "embedded-postgres", [popen([os.path.join(b["binDir"], "pg_dumpall")] + conn + ["-U", role], user=b.get("owner"), env_extra=env)], None,
                                          {"kind": "pg_dumpall", "embedded": "PostgreSQL", "dataDir": b.get("dataDir")}, check=PGALL_CHECK)
                             add(s)
                             res.update(ok=s.get("check", {}).get("ok") is not False, role=role, file=s.get("file"))
@@ -2056,8 +2168,7 @@ def capture(r, comp, phase):
                             res["why"] = str(e)[-300:]
                 entry["embedded"].append(res)
         if phase == 2 and mode == "two-pass":
-            since = (read_json(jdir(r.job, "state.json"), {}) or {}).get("pass1StartedAt") or r.t0
-            add(r.tar(name, "pass2", comp["paths"], ex, newer=float(since) - 120))
+            add(r.files(name, "pass2", comp["paths"], ex))  # Splunk stopped: only what changed since pass 1 is read
         entry["consistency"] = {"live-no-hot": "immutable (warm and cold buckets; hot buckets left out)",
                                 "live": "warm and cold buckets immutable; hot buckets copied while written (crash-consistent: Splunk repairs them at start)",
                                 "two-pass": "stopped (pass 2 taken while Splunk was stopped)"}.get(mode, mode)
@@ -2086,13 +2197,14 @@ def completeness(entry, comp):
         if c is None:
             continue
         detail = c.get("detail") or ("%d archive entries" % c["members"] if "members" in c else "%d table-of-contents entries" % c["tocEntries"] if "tocEntries" in c else "read back")
+        if s.get("kind") in ("files", "docker_volume"):
+            if not s.get("errors"):
+                checks.append({"name": "%s stored" % s["name"], "ok": True, "detail": c.get("detail") or ""})
+            continue
         checks.append({"name": "%s readable" % s["name"], "ok": c.get("ok") is not False, "detail": detail if c.get("ok") is not None else c.get("detail")})
-    on_disk = sum((entry.get("counts") or {}).values())
-    in_tar = sum((s.get("check") or {}).get("members", 0) for s in entry["streams"] if s.get("kind") == "tar")
-    if entry.get("counts") and in_tar:
-        # A live tree can change while it is read; the archive also holds each top folder itself.
-        ok = in_tar >= on_disk * 0.99
-        checks.append({"name": "every file captured", "ok": ok, "detail": "%d entries on disk, %d in the archive" % (on_disk, in_tar)})
+    for s in entry["streams"]:
+        if s.get("kind") in ("files", "docker_volume") and s.get("errors"):
+            checks.append({"name": "every file read (%s)" % s["name"], "ok": False, "detail": s["check"]["detail"]})
     if ad == "splunk" and comp.get("scope") != "config":  # a configuration backup holds no index on purpose
         covered = entry["paths"]
         mode = comp.get("mode") or "live"
@@ -2127,7 +2239,7 @@ def completeness(entry, comp):
         for e in entry.get("embedded") or []:
             checks.append({"name": "Splunk's PostgreSQL (%s)" % e.get("dataDir"), "ok": bool(e.get("ok")),
                            "detail": "dumped with its own pg_dumpall as %s" % e.get("role") if e.get("ok") else
-                           "not dumped: %s. Its files are in the backup but were copied while it ran (not a safe copy on their own). Action: allow a local login for the database's owner, or back up in maintenance (two-pass)" % e.get("why")})
+                           "not dumped: %s. Its files are in the backup but were copied while it ran (not a safe copy on their own). Action: check its .pgpass next to its data folder, or back up in maintenance (two-pass)" % e.get("why")})
     if ad == "mysql":
         dumped = any(s.get("kind") == "mysqldump" for s in entry["streams"])
         checks.append({"name": "databases dumped (mysqldump)", "ok": dumped, "detail": "" if dumped else "no dump"})
@@ -2144,23 +2256,6 @@ def completeness(entry, comp):
     if not entry["streams"]:
         checks.append({"name": "something captured", "ok": False, "detail": "nothing was captured"})
     return {"ok": all(c["ok"] for c in checks), "checks": checks}
-
-
-def count_entries(paths, ex, limit=2000000):
-    res = {}
-    for p in paths:
-        if not os.path.isdir(p):
-            res[p] = 1 if os.path.lexists(p) else 0
-            continue
-        n = 0
-        skip = [e for e in ex if e.startswith("/")]
-        for base, ds, fs in os.walk(p):
-            ds[:] = [d for d in ds if not any(under(os.path.join(base, d), e) for e in skip)]
-            n += len(ds) + len([f for f in fs if not any(under(os.path.join(base, f), e) for e in skip)])
-            if n > limit:
-                break
-        res[p] = n
-    return res
 
 
 def run_export(job, phase, conf):
@@ -2260,8 +2355,9 @@ def platform_items(paths, limit=30000, seconds=30):
 
 
 S3_READ = {
+    "files": "restic restore {snap} --target /TARGET   (one file or folder: add --include <path>)",
+    "docker_volume": "restic restore {snap} --target /TARGET, then copy into a new volume's folder",
     "tar": "sudo tar -x -p -f {f} -C /TARGET   (Windows 10+: tar -xf {f} -C D:\\target)",
-    "docker_volume": "sudo tar -x -f {f} -C <new volume's folder>",
     "docker_image": "docker load -i {f}",
     "pg_dump": "pg_restore --list {f}   (then pg_restore -d <database> {f})",
     "pg_globals": "psql -f {f}   (roles and tablespaces)",
@@ -2297,8 +2393,12 @@ def app_doc_s3(manifest, repo):
             L.append("- Path: `%s`" % p)
         L += ["", "**Files**", ""]
         for s in e["streams"]:
-            L.append("- `%s` (snapshot %s, %d bytes, SHA-256 %s): %s" % (s.get("file"), str(s.get("snapshot"))[:8], s.get("bytes") or 0, s.get("sha256"),
-                                                                       S3_READ.get(s["kind"], S3_READ["tar"]).format(f=s.get("file"))))
+            if s.get("sha256"):
+                L.append("- `%s` (snapshot %s, %d bytes, SHA-256 %s): %s" % (s.get("file"), str(s.get("snapshot"))[:8], s.get("bytes") or 0, s.get("sha256"),
+                                                                           S3_READ.get(s["kind"], S3_READ["tar"]).format(f=s.get("file"), snap=str(s.get("snapshot"))[:8])))
+            else:
+                L.append("- %s: snapshot %s, %d file(s), %d bytes from %s: %s" % (s.get("name"), str(s.get("snapshot"))[:8], s.get("files") or 0, s.get("bytes") or 0,
+                                                                         ", ".join("`%s`" % p for p in s.get("paths") or []), S3_READ.get(s["kind"], S3_READ["files"]).format(snap=str(s.get("snapshot"))[:8], f=s.get("file"))))
         c = e.get("completeness") or {}
         if c.get("checks"):
             L += ["", "**Completeness** (checked when the backup ran): %s" % ("complete" if c.get("ok") else "NOT complete"), ""]
@@ -2319,8 +2419,45 @@ def app_doc_s3(manifest, repo):
     ex = [x for x in manifest.get("exclusions") or [] if not str(x.get("why", "")).startswith("not portable")]
     if ex:
         L += ["## Left out on purpose", ""] + ["- `%s`: %s" % (x["path"], x["why"]) for x in ex[:200]] + [""]
-    L += ["## Checking it without OpsX", "", "`sha256sum` each restored file against the SHA-256 above; `restic check` checks the repository.", ""]
+    L += ["## Checking it without OpsX", "", "`sha256sum` each restored dump against the SHA-256 above; `restic restore --verify` checks restored files; `restic check` checks the repository.",
+          "", "The server this came from (operating system, packages, services, network, firewall) is described in SERVER.md, stored with this backup.", ""]
     return "\n".join(L)
+
+
+def server_doc():
+    """What a rebuild elsewhere needs to know about this server, as reference (never applied anywhere): OS, packages,
+    services, users, schedules, network, firewall rules, disks. Read locally; stored encrypted with the backup."""
+    facts = host_facts()
+    fam = facts["os"]["family"]
+    pk = packages(fam) or {}
+    sv = services() or {}
+    users, groups = users_groups(set())
+
+    def out(argv, limit=20000):
+        rc, txt = run(argv, 15)
+        return (txt or "").strip()[:limit] if rc == 0 else None
+    net = {"addresses": out(["ip", "-br", "addr"]), "routes": out(["ip", "route"]), "resolv": (read_text("/etc/resolv.conf", 4000) or "").strip()}
+    fw = {"ufw": out(["ufw", "status", "verbose"]), "nftables": out(["nft", "list", "ruleset"]), "iptables": out(["iptables-save"])}
+    data = {"format": "opsx-server/1", "host": facts, "packages": {"manager": pk.get("manager"), "count": pk.get("count"), "manual": pk.get("manual")},
+            "services": {"running": [u["unit"] for u in sv.get("units", []) if u.get("sub") == "running"], "enabled": [u["unit"] for u in sv.get("units", []) if u.get("enabled")],
+                         "custom": sv.get("custom", [])}, "units": unit_details(), "users": users, "groups": groups, "cron": cron(), "mounts": mounts(), "listening": listening(),
+            "network": net, "firewall": fw, "notPortable": not_portable()}
+    o = facts["os"]
+    L = ["# Server %s" % facts["hostname"], "", "Reference for rebuilding on another server or provider: nothing here is applied automatically. Provider-specific",
+         "settings (network interfaces, cloud agents, disk identifiers) belong to this machine and are listed as such.", "",
+         "- System: %s · kernel %s · %s · %s CPU · %d MiB memory · provider %s" % (o.get("pretty"), facts["kernel"], facts["arch"], facts["cpus"],
+                                                                                 (facts.get("memoryBytes") or 0) // 1048576, (facts.get("provider") or {}).get("name")),
+         "- Time zone: %s" % facts.get("timezone"), "", "## Disks", ""]
+    L += ["- %s %s: %s of %s used" % (m["target"], m["fstype"], m.get("usedBytes"), m.get("sizeBytes")) for m in data["mounts"]]
+    L += ["", "## Installed by hand (%s, %s packages in all)" % (pk.get("manager"), pk.get("count")), "", ", ".join((pk.get("manual") or [])[:400]) or "—", ""]
+    L += ["## Custom services", ""] + ["- %s: %s (folder %s, user %s)" % (u["unit"], u.get("program"), u.get("workingDir"), u.get("user")) for u in data["units"]] + [""]
+    L += ["## Listening", ""] + ["- %s/%s on %s: %s" % (l["port"], l["proto"], l["address"], l.get("process")) for l in data["listening"] or []] + [""]
+    L += ["## Users", ""] + ["- %s (uid %s, groups %s)" % (u["name"], u["uid"], ", ".join(u.get("groups") or [])) for u in users] + [""]
+    for k, v in (("Network", net["addresses"]), ("Routes", net["routes"]), ("Firewall (ufw)", fw["ufw"]), ("Firewall (nftables)", fw["nftables"]), ("Firewall (iptables)", fw["iptables"])):
+        if v:
+            L += ["## %s" % k, "", "```", v, "```", ""]
+    L += ["## Not portable", ""] + ["- %s: %s" % (n["path"], n["why"]) for n in data["notPortable"]] + [""]
+    return data, "\n".join(L)
 
 
 def checks_for_index(checks, limit=300):
@@ -2341,7 +2478,10 @@ def finish(r, entries):
         e["bytes"] = sum(s.get("bytes", 0) for s in e["streams"])
         for s in e["streams"]:
             s.pop("complete", None)
-            files.append({"name": s["file"], "bytes": s["bytes"], "sha256": s["sha256"], "snapshot": s["snapshot"], "dataAdded": s.get("dataAdded", 0)})
+            f = {"name": s["file"], "bytes": s["bytes"], "sha256": s["sha256"], "snapshot": s["snapshot"], "dataAdded": s.get("dataAdded", 0)}
+            if not s.get("sha256"):  # folders and files read by Restic itself: restored with restic restore
+                f.update(kind=s.get("kind"), files=s.get("files"), paths=s.get("paths"))
+            files.append(f)
     manifest = {"format": "opsx-manifest/1", "package": plan["package"], "id": plan["job"], "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "agentVersion": VERSION, "source": src, "components": entries, "exclusions": plan.get("exclusions") or [],
                 "secrets": plan.get("secrets") or [], "notPortable": plan.get("notPortable") or []}
@@ -2352,6 +2492,12 @@ def finish(r, entries):
 
     put("manifest.json", json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     put("APPLICATION.md", app_doc_s3(manifest, plan["store"]["repo"]).encode("utf-8"))
+    try:
+        sdata, sdoc = server_doc()
+        put("server.json", json.dumps(sdata, separators=(",", ":"), sort_keys=True, default=str).encode("utf-8"))
+        put("SERVER.md", sdoc.encode("utf-8"))
+    except Exception as ex:  # the server description is reference: its failure doesn't fail the backup
+        manifest.setdefault("notes", []).append("server description not made: %s" % str(ex)[:200])
     failed = [e["name"] for e in entries if not (e.get("completeness") or {}).get("ok", bool(e["streams"])) and e["adapter"] != "linux"]
     index = {"format": "opsx-backup/1", "package": plan["package"], "id": plan["job"], "createdAt": manifest["createdAt"], "server": plan.get("serverName") or facts["hostname"],
              "agentVersion": VERSION, "encryption": "restic", "compression": "restic", "backupType": plan.get("backupType"), "repository": plan["store"]["repo"],
