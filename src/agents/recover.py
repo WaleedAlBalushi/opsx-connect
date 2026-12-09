@@ -25,7 +25,7 @@ import tempfile
 import time
 import zlib
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 MARK = "OPSXRC1 "
 BUDGET = 22000  # characters; SSM keeps 24,000 of stdout
 PAGE_BYTES = 11000  # compressed inventory bytes per "inventory" answer
@@ -390,8 +390,99 @@ def listening():
         local = f[4]
         addr, _, port = local.rpartition(":")
         m = re.search(r'\(\("([^"]+)"', line)
-        res.append({"proto": f[0], "address": addr, "port": port, "process": m.group(1) if m else None})
+        pm = re.search(r"pid=(\d+)", line)
+        res.append({"proto": f[0], "address": addr, "port": port, "process": m.group(1) if m else None, "pid": int(pm.group(1)) if pm else None})
     return res[:200]
+
+
+SECRET_ARG = re.compile(r"(pass|secret|token|key|credential|auth)", re.I)
+
+
+def clean_argv(argv):
+    """A command line without secret values: --password=x and the value after -p/--token style flags are replaced."""
+    res, hide = [], False
+    mysqlish = bool(argv) and re.search(r"mysql|mariadb", os.path.basename(argv[0]))
+    for a in argv[:12]:
+        a = re.sub(r"(://[^/:@\s]*:)[^@/\s]+@", r"\1<hidden>@", a)  # user:password@ in a connection URL
+        if mysqlish and re.match(r"^-p.+", a):  # mysql -pSECRET
+            res.append("-p<hidden>")
+        elif hide:
+            res.append("<hidden>")
+            hide = False
+        elif "=" in a and SECRET_ARG.search(a.split("=", 1)[0]):
+            res.append(a.split("=", 1)[0] + "=<hidden>")
+        elif a.startswith("-") and SECRET_ARG.search(a):
+            res.append(a)
+            hide = True
+        else:
+            res.append(a[:200])
+    return res
+
+
+def process_facts(procs, listen):
+    """Long-running programs on this host (not in containers): what runs, as whom, from where, on which ports. OpsX
+    recognises them with its signature catalog; anything it doesn't know is still listed. One entry per program."""
+    ports = {}
+    for l in listen or []:
+        if l.get("pid"):
+            ports.setdefault(l["pid"], set()).add("%s/%s" % (l["port"], l["proto"]))
+    by_exe = {}
+    for p in procs:
+        argv0 = (p.get("argv") or [""])[0]
+        exe = p.get("exe") or (argv0 if argv0.startswith("/") else None)
+        if not exe or exe.startswith(("/usr/lib/systemd/", "/lib/systemd/")) or os.path.basename(exe) in (
+                "bash", "sh", "dash", "zsh", "sudo", "su", "sshd", "agetty", "login", "python3", "sleep", "ps", "systemd", "cron", "crond", "dbus-daemon",
+                "tar", "restic", "ss") or "/opsx-recover/" in exe:
+            continue
+        stat_line = read_text("/proc/%d/stat" % p["pid"], 2000) or ""
+        try:
+            ppid = int(stat_line.rsplit(")", 1)[1].split()[1])
+        except (IndexError, ValueError):
+            ppid = None
+        unit = None
+        for line in (read_text("/proc/%d/cgroup" % p["pid"], 4000) or "").splitlines():
+            m = re.search(r"/([^/]+\.service)", line)
+            if m:
+                unit = m.group(1)
+        if ppid not in (1, None) and p["pid"] not in ports and not unit:
+            continue  # a child of another program: its parent stands for it
+        try:
+            cwd = os.readlink("/proc/%d/cwd" % p["pid"])
+        except OSError:
+            cwd = None
+        e = by_exe.setdefault(exe, {"exe": exe, "name": os.path.basename(exe), "argv": clean_argv(p.get("argv") or []), "user": user_of(p["uid"]),
+                                    "cwd": cwd, "unit": unit, "pids": 0, "ports": set()})
+        e["pids"] += 1
+        e["ports"] |= ports.get(p["pid"], set())
+        e["unit"] = e["unit"] or unit
+    res = []
+    for e in sorted(by_exe.values(), key=lambda x: x["exe"]):
+        e["ports"] = sorted(e["ports"])[:20]
+        res.append(e)
+    return res[:200]
+
+
+def unit_details():
+    """Custom systemd services (/etc/systemd/system): the program, its folder, its user and settings files."""
+    res = []
+    try:
+        entries = sorted(os.scandir("/etc/systemd/system"), key=lambda e: e.name)
+    except OSError:
+        return res
+    for e in entries:
+        if not e.name.endswith(".service") or not e.is_file(follow_symlinks=False):
+            continue
+        txt = read_text(e.path, 20000) or ""
+
+        def val(k):
+            m = re.search(r"^\s*%s\s*=\s*(.+)$" % k, txt, re.M)
+            return m.group(1).strip() if m else None
+        start = val("ExecStart") or ""
+        prog = next((w for w in start.lstrip("@-:+!").split() if w.startswith("/")), None)
+        env_files = [w.lstrip("-") for w in re.findall(r"^\s*EnvironmentFile\s*=\s*(.+)$", txt, re.M)]
+        res.append({"unit": e.name, "file": e.path, "program": prog, "workingDir": val("WorkingDirectory"), "user": val("User"),
+                    "environmentFiles": env_files[:5], "description": (val("Description") or "")[:120]})
+    return res[:100]
 
 
 def tools(conf):
@@ -425,14 +516,18 @@ def processes():
             if not argv or not argv[0]:
                 continue
             if me is not None:
-                r = os.stat("/proc/%s/root" % e.name)
-                if (r.st_dev, r.st_ino) != (me.st_dev, me.st_ino):
-                    continue
+                try:
+                    r = os.stat("/proc/%s/root" % e.name)
+                    if (r.st_dev, r.st_ino) != (me.st_dev, me.st_ino):
+                        continue
+                except PermissionError:
+                    pass  # root without CAP_SYS_PTRACE (a restricted container): keep it, with what is readable (its command line)
             exe = None
             try:
                 exe = os.readlink("/proc/%s/exe" % e.name)
             except OSError:
-                pass
+                # Unreadable without CAP_SYS_PTRACE (restricted containers): its command line names the program.
+                exe = argv[0] if argv[0].startswith("/") else None
             res.append({"pid": int(e.name), "argv": [a for a in argv if a][:12], "exe": exe, "uid": os.stat("/proc/" + e.name).st_uid})
         except OSError:
             continue
@@ -570,6 +665,17 @@ def detect_splunk(procs, secrets, measure_queue):
     return apps
 
 
+def find_tool_dir(home, tool, depth=5, also=()):
+    """The folder inside an installation that holds a program (Splunk's own pg_dumpall, with the ones it needs), skipping
+    its data and settings."""
+    base = home.rstrip("/").count("/")
+    for root, dirs, files in os.walk(home):
+        if tool in files and os.access(os.path.join(root, tool), os.X_OK) and all(t in files for t in also):
+            return root
+        dirs[:] = [x for x in dirs if root.count("/") - base < depth and not (root == home and x in ("var", "etc"))]
+    return None
+
+
 def detect_postgres(procs, measure_queue, splunks=()):
     apps, seen = [], set()
     clusters = []
@@ -592,9 +698,20 @@ def detect_postgres(procs, measure_queue, splunks=()):
             continue
         seen.add(d)
         host = next((s for s in splunks if under(os.path.realpath(d), os.path.realpath(s["home"]))), None)
-        if host:  # Splunk Enterprise 10 ships and runs its own PostgreSQL: a part of Splunk, never an application of its own
-            host["bundled"] = host.get("bundled", []) + [{"name": "PostgreSQL", "version": c["version"], "dataDir": d, "running": c["status"] == "online"}]
-            host["warnings"].append("Splunk runs its own PostgreSQL %s in %s. Copying those files while Splunk runs isn't a safe backup: use Splunk's own backup for it." % (c["version"] or "(version unknown)", d))
+        if host:  # Splunk Enterprise 10 ships and runs its own PostgreSQL: a part of Splunk, dumped with Splunk's own tools
+            pid = (read_text(os.path.join(d, "postmaster.pid"), 2000) or "").splitlines()
+            exe = next((p["exe"] for p in procs if p["exe"] and os.path.basename(p["exe"]) in ("postgres", "postmaster") and d in (p["argv"] or [])), None)
+            bin_dir = os.path.dirname(exe) if exe and under(os.path.realpath(exe), os.path.realpath(host["home"])) else None
+            # pg_dumpall runs the pg_dump next to it: the folder must hold both.
+            if not bin_dir or not all(os.path.isfile(os.path.join(bin_dir, t)) for t in ("pg_dumpall", "pg_dump", "psql")):
+                bin_dir = find_tool_dir(host["home"], "pg_dumpall", also=("pg_dump", "psql"))
+            host["bundled"] = host.get("bundled", []) + [{
+                "name": "PostgreSQL", "version": c["version"], "dataDir": d, "running": c["status"] == "online", "owner": c["owner"],
+                # postmaster.pid: pid, data dir, start time, port, socket folder, listen address
+                "port": pid[3].strip() if len(pid) > 3 and pid[3].strip().isdigit() else None,
+                "socketDir": pid[4].strip() if len(pid) > 4 and pid[4].strip().startswith("/") else None,
+                "binDir": bin_dir if bin_dir and os.path.isfile(os.path.join(bin_dir, "pg_dumpall")) else None}]
+            host["warnings"].append("Splunk runs its own PostgreSQL %s in %s: it is dumped with its own pg_dumpall during the backup (its files alone, copied while it runs, aren't a safe backup)." % (c["version"] or "(version unknown)", d))
             continue
         owner = c["owner"] or "postgres"
         app = {"adapter": "postgresql", "name": "PostgreSQL", "support": "supported", "version": c["version"], "dataDir": d,
@@ -618,6 +735,29 @@ def detect_postgres(procs, measure_queue, splunks=()):
         except OSError:
             pass
         apps.append(app)
+    return apps
+
+
+def detect_mysql(procs, measure_queue):
+    """MySQL or MariaDB on this host: dumped with mysqldump (one consistent transaction for InnoDB), never copied live."""
+    apps, seen = [], set()
+    for p in procs:
+        exe = p.get("exe") or ""
+        if os.path.basename(exe) not in ("mysqld", "mariadbd"):
+            continue
+        argv = p.get("argv") or []
+        opt = lambda k: next((a.split("=", 1)[1] for a in argv if a.startswith("--%s=" % k)), None)
+        d = opt("datadir") or "/var/lib/mysql"
+        if d in seen:
+            continue
+        seen.add(d)
+        rc, ver = run([exe, "--version"], 10)
+        apps.append({"adapter": "mysql", "name": "MariaDB" if "mariadb" in (exe + (ver or "")).lower() else "MySQL", "support": "supported",
+                     "version": (re.search(r"Ver\s+(\S+)", ver or "") or re.search(r"(\d+\.\d+\.\d+)", ver or "") or [None, None])[1] if rc == 0 else None,
+                     "dataDir": d, "socket": opt("socket"), "port": opt("port"), "running": True, "owner": user_of(p["uid"]),
+                     "paths": [{"path": d, "role": "database files (captured with mysqldump, not copied)"}],
+                     "warnings": ["Dumped with mysqldump as root over the local socket: InnoDB tables in one consistent transaction; other engines (MyISAM) may change during the dump."]})
+        measure_queue.append((d, 1))
     return apps
 
 
@@ -716,11 +856,10 @@ def container_apps(docker):
             apps.append({"adapter": "postgresql", "name": "PostgreSQL (container %s)" % c["name"], "support": "supported", "container": c["name"],
                          "running": c["state"] == "running", "volumes": volumes_of(c), "paths": [],
                          "warnings": ["Captured with pg_dump through docker exec, not by copying its volume."]})
-        elif re.search(r"(^|/)splunk(/|:|$)", img):
-            apps.append({"adapter": "docker", "name": "Splunk (container %s)" % c["name"], "support": "generic", "container": c["name"],
-                         "running": c["state"] == "running", "volumes": volumes_of(c),
-                         "binds": [m["source"] for m in c["mounts"] if m["type"] == "bind"][:20], "paths": [],
-                         "warnings": ["Splunk in a container is captured through its Docker volumes for now; the Splunk-aware two-pass capture for containers comes with the Splunk adapter (P6.5)."]})
+        elif re.search(r"(^|/)(mysql|mariadb|percona)(:|$)", img):
+            apps.append({"adapter": "mysql", "name": "%s (container %s)" % ("MariaDB" if "mariadb" in img else "MySQL", c["name"]), "support": "supported",
+                         "container": c["name"], "running": c["state"] == "running", "volumes": volumes_of(c), "paths": [],
+                         "warnings": ["Captured with mysqldump through docker exec (the root password from the container's own environment), not by copying its volume."]})
     return apps
 
 
@@ -971,7 +1110,7 @@ def summary_of(inv):
             a["indexes"] = a["indexes"][:60]
             a["indexesTrimmed"] = True
     trimmed = []
-    for key in ("sizes", "groups", "users", "cron", "mounts"):
+    for key in ("processes", "units", "sizes", "groups", "users", "cron", "mounts"):
         if len(encode(s)) <= BUDGET:
             break
         if key in s:
@@ -998,6 +1137,7 @@ def v_discover(_a, conf):
     procs = processes()
     apps = detect_splunk(procs, secrets, queue)
     apps += detect_postgres(procs, queue, apps)
+    apps += detect_mysql(procs, queue)
     docker = docker_state(queue, secrets)
     apps += container_apps(docker)
     apps += detect_wazuh(secrets, queue)
@@ -1005,10 +1145,19 @@ def v_discover(_a, conf):
     find_secrets(users, secrets)
     claimed = [p["path"] for a in apps for p in a.get("paths", [])]
     candidates = candidate_folders(claimed, queue)
+    listen = listening()
+    units = unit_details()
+    progs = process_facts(procs, listen)
+    # Folders of custom services and unrecognised programs are measured too: OpsX offers them as backup targets.
+    for d in sorted({u["workingDir"] for u in units if u.get("workingDir", "") and u["workingDir"].startswith("/")} |
+                    {p["cwd"] for p in progs if p.get("cwd") and p["cwd"] not in ("/", "/root") and not p["cwd"].startswith(("/proc", "/sys", "/dev", "/run", "/tmp"))}):
+        if not any(under(d, c) for c in claimed) and not any(c["path"] == d for c in candidates):
+            queue.append((d, 3))
     inv = {
-        "opsx_recover": 1, "agentVersion": VERSION, "format": 1, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "opsx_recover": 1, "agentVersion": VERSION, "format": 2, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": facts, "mounts": ms, "snapshots": snapshot_support(ms), "packages": packages(facts["os"]["family"]),
-        "services": services(), "cron": cron(), "users": users, "groups": groups, "firewall": firewall(), "listening": listening(),
+        "processes": progs, "units": units,
+        "services": services(), "cron": cron(), "users": users, "groups": groups, "firewall": firewall(), "listening": listen,
         "docker": docker, "apps": apps, "candidates": candidates, "secrets": secrets, "notPortable": not_portable(),
         "tools": tools(conf), "scope": {"roots": conf["ROOTS"], "deny": conf["DENY"]},
     }
@@ -1056,7 +1205,7 @@ def v_inventory(a, _conf):
 # Restic compresses, deduplicates and encrypts. A stream that finished is never sent again when a job is resumed.
 
 JOBS = os.path.join(STATE, "jobs")
-ADAPTER_NAMES = ("linux", "files", "postgresql", "docker", "splunk", "opsx", "wazuh")
+ADAPTER_NAMES = ("linux", "files", "postgresql", "mysql", "docker", "splunk", "opsx", "wazuh")
 LINUX_PATHS = ["/etc/systemd/system", "/etc/cron.d", "/etc/crontab", "/var/spool/cron", "/etc/sysctl.d", "/etc/security/limits.d",
                "/etc/logrotate.d", "/etc/profile.d", "/etc/default"]
 AGENT_KEY = os.path.join(STATE, "agent-key.pem")
@@ -1192,11 +1341,16 @@ def check_plan(plan, job, conf):
         if c.get("adapter") not in ADAPTER_NAMES or not re.match(r"^[a-z0-9][a-z0-9._-]{0,60}$", str(c.get("name", ""))) or c["name"] in names:
             fail("component %r isn't valid" % c.get("name"), "refused")
         names.add(c["name"])
-        for p in list(c.get("paths") or []) + [v.get("mountpoint") for v in c.get("volumes") or [] if isinstance(v, dict)]:
+        for p in list(c.get("paths") or []) + list(c.get("binds") or []) + [v.get("mountpoint") for v in c.get("volumes") or [] if isinstance(v, dict)]:
             if p:
                 why = in_scope(conf, p)
                 if why:
                     fail("component %s: %s" % (c["name"], why), "refused")
+        # Splunk's own PostgreSQL tools run only from inside that Splunk installation.
+        for b in c.get("bundled") or []:
+            bd = b.get("binDir") if isinstance(b, dict) else None
+            if bd and not (c.get("home") and under(os.path.realpath(bd), os.path.realpath(c["home"]))):
+                fail("component %s: the PostgreSQL tools must be inside %s" % (c["name"], c.get("home")), "refused")
 
 
 # ---- This server's key: secrets from OpsX are encrypted to it ---------------------------------------------------------------
@@ -1584,11 +1738,15 @@ TAR_CHECK = ["bash", "-c", "set -o pipefail; tar -tf - | wc -l"]
 ZSTD_CHECK = None
 # Reads the whole dump (not only its table of contents) and counts its entries; the script output goes nowhere.
 PG_LIST_CHECK = ["bash", "-c", "set -o pipefail; pg_restore -f - | awk '/^-- Name: /{n++} END{print n+0}'"]
+# mysqldump writes "-- Dump completed" as its very last line only when it finished without an error.
+MYSQL_CHECK = ["bash", "-c", "tail -c 300 | grep -q -- '-- Dump completed'"]
+# pg_dumpall's script ends with this line only when it finished.
+PGALL_CHECK = ["bash", "-c", "tail -c 300 | grep -q -- 'PostgreSQL database cluster dump complete'"]
 
 
 def check_tool(check):
     """The program a check really needs (the bash wrappers need it, not bash)."""
-    return "pg_restore" if check is PG_LIST_CHECK else "tar"
+    return "pg_restore" if check is PG_LIST_CHECK else "grep" if check in (MYSQL_CHECK, PGALL_CHECK) else "tar"
 
 
 class Broken:
@@ -1679,7 +1837,7 @@ class Runner:
                     pass
             return prev
         kind = (meta or {}).get("kind", "tar")
-        ext = {"tar": ".tar", "docker_volume": ".tar", "docker_image": ".tar", "pg_dump": ".dump", "pg_globals": ".sql", "pg_dumpall": ".sql"}.get(kind, ".bin")
+        ext = {"tar": ".tar", "docker_volume": ".tar", "docker_image": ".tar", "pg_dump": ".dump", "pg_globals": ".sql", "pg_dumpall": ".sql", "mysqldump": ".sql"}.get(kind, ".bin")
         filename = "%s.%s%s" % (comp, sname, ext)
         if kind == "docker_image":
             check = TAR_CHECK
@@ -1722,6 +1880,14 @@ class Runner:
         for p in src_procs:
             err = p.stderr.read().decode("utf-8", "replace") if p.stderr else ""
             errs.append((os.path.basename(str(p.args[0])), p.wait(), err.strip()[-300:]))
+        # The source's own error says why (Restic would only say "no data read").
+        for prog, rc, err in errs:
+            if rc != 0 and not (prog == "tar" and rc == 1):
+                try:
+                    self.store.finish(rp, filename)
+                except OSError:
+                    pass
+                raise OSError("%s failed (exit %s): %s" % (prog, rc, err or "no message"))
         stored = self.store.finish(rp, filename)
         entry = {"name": sname, "kind": kind, "compression": "restic", "bytes": total, "sha256": h.hexdigest(), "file": filename, "snapshot": stored["snapshot"],
                  "dataAdded": stored["dataAdded"], "meta": {k: v for k, v in (meta or {}).items() if k != "kind"}, "complete": True}
@@ -1801,7 +1967,7 @@ def capture(r, comp, phase):
         if comp.get("container"):
             c = comp["container"]
             user = comp.get("dbUser") or "postgres"
-            add(r.stream(name, "dumpall", r.zstd([popen(["docker", "exec", c, "pg_dumpall", "-U", user])]), "zstd", {"kind": "pg_dumpall", "container": c}, check=ZSTD_CHECK))
+            add(r.stream(name, "dumpall", r.zstd([popen(["docker", "exec", c, "pg_dumpall", "-U", user])]), "zstd", {"kind": "pg_dumpall", "container": c}, check=PGALL_CHECK))
             entry["restore"] = {"container": c, "user": user}
         else:
             pa = ["-p", str(port)] if port else []
@@ -1814,9 +1980,24 @@ def capture(r, comp, phase):
             rc, v = run(["pg_dump", "--version"], 10)
             entry["restore"] = {"owner": own, "port": port, "version": comp.get("version"), "databases": dbs, "pgDump": v.strip() if rc == 0 else None}
         entry["consistency"] = "application"
+    elif ad == "mysql":
+        flags = ["--all-databases", "--single-transaction", "--routines", "--events", "--triggers", "--hex-blob", "--quick"]
+        if comp.get("container"):
+            c = comp["container"]
+            # The root password stays inside the container: read from its own environment by its own shell.
+            cmd = 'p="${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"; d=$(command -v mysqldump || command -v mariadb-dump); exec "$d" -uroot ${p:+-p"$p"} ' + " ".join(flags)
+            add(r.stream(name, "dump", [popen(["docker", "exec", c, "sh", "-c", cmd])], None, {"kind": "mysqldump", "container": c}, check=MYSQL_CHECK))
+            entry["restore"] = {"container": c}
+        else:
+            tool = shutil.which("mysqldump", path=RUN_ENV["PATH"]) or shutil.which("mariadb-dump", path=RUN_ENV["PATH"]) or "mysqldump"
+            add(r.stream(name, "dump", [popen([tool] + (["--socket=" + comp["socket"]] if comp.get("socket") else []) + flags)], None, {"kind": "mysqldump"}, check=MYSQL_CHECK))
+            entry["restore"] = {"version": comp.get("version"), "dataDir": comp.get("dataDir")}
+        entry["consistency"] = "application (one transaction for InnoDB)"
     elif ad == "docker":
         if comp.get("paths"):
             add(r.tar(name, "compose", comp["paths"], ex))
+        if comp.get("binds"):  # host folders mounted into the containers (their data lives there, not in a volume)
+            add(r.tar(name, "binds", comp["binds"], ex))
         for v in comp.get("volumes") or []:
             mp = v["mountpoint"]
             if os.path.isdir(mp):
@@ -1839,18 +2020,50 @@ def capture(r, comp, phase):
         entry["restore"] = {"deployDir": comp["paths"][0] if comp.get("paths") else None, "envIncluded": bool(comp.get("envIncluded"))}
         entry["consistency"] = "application"
     elif ad == "splunk":
-        mode = comp.get("mode") or "live-no-hot"
+        mode = comp.get("mode") or "live"
         if phase == 1:
             extra = ["--exclude=hot_*"] if mode in ("live-no-hot", "two-pass") else []
             add(r.tar(name, "pass1", comp["paths"], ex, extra=extra))
+            # Splunk's own PostgreSQL (Splunk 10): a dump with its own pg_dumpall over its socket, as its owner. A failure
+            # doesn't stop the backup; the part is reported missing (with the reason) and the backup isn't complete.
+            entry["embedded"] = []
+            for b in comp.get("bundled") or []:
+                if b.get("name") != "PostgreSQL" or not b.get("running"):
+                    continue
+                res = {"name": "PostgreSQL", "dataDir": b.get("dataDir"), "ok": False}
+                if not b.get("binDir") or not b.get("socketDir") or not b.get("port"):
+                    res["why"] = "its pg_dumpall, socket or port wasn't found at discovery"
+                else:
+                    conn = ["-h", b["socketDir"], "-p", str(b["port"])]
+                    role, why = None, ""
+                    for cand in [x for x in (b.get("owner"), "postgres", "splunk") if x]:
+                        rc, txt = run([os.path.join(b["binDir"], "psql"), "-X", "-At"] + conn + ["-U", cand, "-d", "postgres", "-c", "select 1"], 20, as_user=b.get("owner"))
+                        if rc == 0:
+                            role = cand
+                            break
+                        why = (txt or "").strip()[-200:]
+                    if not role:
+                        res["why"] = "no local login was accepted (%s)" % why
+                    else:
+                        try:
+                            s = r.stream(name, "embedded-postgres", [popen([os.path.join(b["binDir"], "pg_dumpall")] + conn + ["-U", role], user=b.get("owner"))], None,
+                                         {"kind": "pg_dumpall", "embedded": "PostgreSQL", "dataDir": b.get("dataDir")}, check=PGALL_CHECK)
+                            add(s)
+                            res.update(ok=s.get("check", {}).get("ok") is not False, role=role, file=s.get("file"))
+                            if not res["ok"]:
+                                res["why"] = s["check"].get("detail") or "the dump didn't finish"
+                        except OSError as e:
+                            res["why"] = str(e)[-300:]
+                entry["embedded"].append(res)
         if phase == 2 and mode == "two-pass":
             since = (read_json(jdir(r.job, "state.json"), {}) or {}).get("pass1StartedAt") or r.t0
             add(r.tar(name, "pass2", comp["paths"], ex, newer=float(since) - 120))
-        entry["consistency"] = {"live-no-hot": "immutable (warm and cold buckets; hot buckets left out)", "live": "live (hot buckets crash-consistent at best)",
+        entry["consistency"] = {"live-no-hot": "immutable (warm and cold buckets; hot buckets left out)",
+                                "live": "warm and cold buckets immutable; hot buckets copied while written (crash-consistent: Splunk repairs them at start)",
                                 "two-pass": "stopped (pass 2 taken while Splunk was stopped)"}.get(mode, mode)
         rs = dict(comp.get("restore") or {})
         rs.update({"home": comp.get("home"), "owner": comp.get("owner"), "arch": os.uname().machine, "indexes": comp.get("indexes") or [],
-                   "hotBucketsExcluded": mode == "live-no-hot"})
+                   "hotBucketsExcluded": mode == "live-no-hot", "embedded": entry.get("embedded") or []})
         ver = kv_file(os.path.join(comp.get("home") or "/opt/splunk", "etc", "splunk.version"))
         rs.update({"version": ver.get("VERSION") or rs.get("version"), "build": ver.get("BUILD"), "platform": ver.get("PLATFORM")})
         entry["restore"] = rs
@@ -1882,11 +2095,42 @@ def completeness(entry, comp):
         checks.append({"name": "every file captured", "ok": ok, "detail": "%d entries on disk, %d in the archive" % (on_disk, in_tar)})
     if ad == "splunk" and comp.get("scope") != "config":  # a configuration backup holds no index on purpose
         covered = entry["paths"]
+        mode = comp.get("mode") or "live"
+        hot_total = 0
         for i in (comp.get("indexes") or []):
-            hp = i.get("homePath")
-            inside = bool(hp) and any(under(hp, p) for p in covered) and os.path.isdir(hp)
-            warm = len([e for e in os.scandir(hp) if e.is_dir() and e.name.startswith(("db_", "rb_"))]) if inside else None
-            checks.append({"name": "index %s" % i.get("name"), "ok": inside, "detail": "%d warm/cold buckets in its home path" % warm if inside else "its folder %s isn't in the backup" % hp})
+            name = "index %s" % i.get("name")
+            for label, p in (("home", i.get("homePath")), ("cold", i.get("coldPath"))):
+                if not p:
+                    continue
+                exists = os.path.isdir(p)
+                inside = any(under(p, c) for c in covered)
+                if not exists:
+                    # A disabled index (Splunk ships some, e.g. splunklogger) has no folder: nothing on disk to back up.
+                    if i.get("disabled"):
+                        checks.append({"name": "%s (%s)" % (name, label), "ok": True, "detail": "disabled in Splunk: no data on disk (%s doesn't exist)" % p})
+                    else:
+                        checks.append({"name": "%s (%s)" % (name, label), "ok": False, "detail": "enabled in Splunk, but its folder %s doesn't exist: an unmounted disk or a wrong path in indexes.conf" % p})
+                    continue
+                if not inside:
+                    checks.append({"name": "%s (%s)" % (name, label), "ok": False, "detail": "its folder %s isn't in this backup's paths" % p})
+                    continue
+                counts = bucket_counts(p) or {}
+                hot_total += counts.get("hot", 0)
+                checks.append({"name": "%s (%s)" % (name, label), "ok": True, "detail": "%d warm/cold bucket(s)%s" % (
+                    counts.get("warm", 0), ", %d hot" % counts["hot"] if counts.get("hot") else "")})
+        if hot_total:
+            left_out = mode in ("live-no-hot",)
+            checks.append({"name": "hot buckets (newest events)", "ok": not left_out,
+                           "detail": "%d hot bucket(s) left out: events since their last roll to warm are missing" % hot_total if left_out else
+                           "%d hot bucket(s) copied while Splunk wrote them (crash-consistent: Splunk repairs them at start; the last seconds may be missing)" % hot_total
+                           if mode == "live" else "%d hot bucket(s) copied with Splunk stopped (pass 2)" % hot_total})
+        for e in entry.get("embedded") or []:
+            checks.append({"name": "Splunk's PostgreSQL (%s)" % e.get("dataDir"), "ok": bool(e.get("ok")),
+                           "detail": "dumped with its own pg_dumpall as %s" % e.get("role") if e.get("ok") else
+                           "not dumped: %s. Its files are in the backup but were copied while it ran (not a safe copy on their own). Action: allow a local login for the database's owner, or back up in maintenance (two-pass)" % e.get("why")})
+    if ad == "mysql":
+        dumped = any(s.get("kind") == "mysqldump" for s in entry["streams"])
+        checks.append({"name": "databases dumped (mysqldump)", "ok": dumped, "detail": "" if dumped else "no dump"})
     if ad == "postgresql" and not comp.get("container"):
         dumped = {(s.get("meta") or {}).get("database") for s in entry["streams"] if s.get("kind") == "pg_dump"}
         for db in comp.get("databases") or []:
@@ -1895,6 +2139,8 @@ def completeness(entry, comp):
         got = {(s.get("meta") or {}).get("volume") for s in entry["streams"] if s.get("kind") == "docker_volume"}
         for v in comp.get("volumes") or []:
             checks.append({"name": "volume %s" % v["name"], "ok": v["name"] in got, "detail": "" if v["name"] in got else "not captured"})
+        for b in comp.get("binds") or []:
+            checks.append({"name": "mounted folder %s" % b, "ok": os.path.lexists(b), "detail": "" if os.path.lexists(b) else "missing when the backup ran"})
     if not entry["streams"]:
         checks.append({"name": "something captured", "ok": False, "detail": "nothing was captured"})
     return {"ok": all(c["ok"] for c in checks), "checks": checks}
@@ -2077,6 +2323,13 @@ def app_doc_s3(manifest, repo):
     return "\n".join(L)
 
 
+def checks_for_index(checks, limit=300):
+    """Failed checks first and all of them; then passed ones until the limit (the index must fit in one status answer)."""
+    bad = [c for c in checks if not c.get("ok")]
+    good = [c for c in checks if c.get("ok")]
+    return [{"name": c["name"][:200], "ok": bool(c.get("ok")), "detail": str(c.get("detail") or "")[:400]} for c in (bad + good)[:max(limit, len(bad))]]
+
+
 def finish(r, entries):
     """manifest.json, APPLICATION.md and PACKAGE.json as snapshots too; the index (with every snapshot) goes back to OpsX."""
     plan = r.plan
@@ -2105,7 +2358,11 @@ def finish(r, entries):
              "state": "incomplete" if failed else "complete", "failed": failed, "signingKeyId": plan.get("signingKeyId"), "application": plan.get("application"),
              "components": [{"name": e["name"], "adapter": e["adapter"], "bytes": e["bytes"], "version": (e.get("restore") or {}).get("version"),
                              "complete": (e.get("completeness") or {}).get("ok"), "checks": len((e.get("completeness") or {}).get("checks") or []),
-                             "checksPassed": len([c for c in (e.get("completeness") or {}).get("checks") or [] if c["ok"]])} for e in entries],
+                             "checksPassed": len([c for c in (e.get("completeness") or {}).get("checks") or [] if c["ok"]]),
+                             # What OpsX shows when someone investigates: every failed check in full, the passed ones up to a limit.
+                             "completeness": {"ok": (e.get("completeness") or {}).get("ok"), "checks": checks_for_index((e.get("completeness") or {}).get("checks") or [])},
+                             "consistency": e.get("consistency"), "warnings": (e.get("warnings") or [])[:10],
+                             "embedded": [{k: x.get(k) for k in ("name", "dataDir", "ok", "why", "role")} for x in e.get("embedded") or []]} for e in entries],
              "files": sorted(files, key=lambda f: f["name"])}
     data = (json.dumps(index, indent=1, sort_keys=True) + "\n").encode("utf-8")
     r.store.put_bytes("PACKAGE.json", data)  # its own snapshot, so the backup describes itself in S3 too
