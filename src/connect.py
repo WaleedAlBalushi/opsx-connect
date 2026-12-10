@@ -13,6 +13,7 @@ Answers given before stay; nothing that works is replaced (SSH keys, Splunk toke
 """
 # Runs on Python 3.6 and newer (older servers), standard library only.
 import base64
+import bz2
 import concurrent.futures
 import glob
 import gzip
@@ -146,9 +147,12 @@ def installer_document(name):
     ]
     lines += SPLUNK_CHECK if name == "OpsX-Install-Splunk" else []
     lines += ["exit 0", "fi", "exec 9>/run/opsx-install.lock; flock -w 400 9", "D=$(mktemp -d /root/opsx-enroll.XXXXXX)", "trap 'rm -rf \"$D\"' EXIT"]
+    # bz2 (unpacked by python3, which every OpsX agent needs anyway): the recovery agent fits AWS's 64 KB per document
+    # with room to spare, where gzip no longer did.
     for n, f in files.items():
-        b = base64.b64encode(gzip.compress(agent(f), 9)).decode()
-        lines += ["base64 -d <<'OPSXB64' | gzip -dc > \"$D/%s\"" % n] + [b[i:i + 200] for i in range(0, len(b), 200)] + ["OPSXB64"]
+        b = base64.b64encode(bz2.compress(agent(f), 9)).decode()
+        lines += ["python3 -c 'import base64,bz2,sys;sys.stdout.buffer.write(bz2.decompress(base64.b64decode(sys.stdin.read())))' <<'OPSXB64' > \"$D/%s\"" % n] \
+            + [b[i:i + 200] for i in range(0, len(b), 200)] + ["OPSXB64"]
     lines += ['cd "$D"'] + ["echo '%s  %s' | sha256sum -c --quiet -" % (sha(agent(f)), n) for n, f in files.items()] + run
     lines += ["install -d -m 0755 /etc/opsx && echo %s > %s" % (version, mark), 'echo "OPSXINSTALL1 %s have=%s want=%s"' % (name, version, version)]
     return json.dumps({
@@ -421,7 +425,7 @@ def open_port(host, i, port=8089, decided=None):
 
 BACKUP_STACK = "OpsX-Backup-Storage"
 BACKUP_RULES = [
-    {"ID": "opsx-exports-expire", "Status": "Enabled", "Filter": {"Prefix": "exports/"}, "Expiration": {"Days": 7}},
+    {"ID": "opsx-exports-expire", "Status": "Enabled", "Filter": {"Prefix": "exports/"}, "Expiration": {"Days": 30}},
     {"ID": "opsx-abort-unfinished-uploads", "Status": "Enabled", "Filter": {"Prefix": ""}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}},
 ]
 PROBE = "probe/connect-deletion-check.txt"
@@ -517,7 +521,7 @@ def storage_plan(a, principal, change):
     if s["stack"]:
         s["todo"].append("Backup storage in bucket %s (%s), stack %s %s: %s" % (bucket, region, BACKUP_STACK, "(update)" if st else "(new)", STORAGE_ROLES))
     if s["rules"] is not None:
-        s["todo"].append("Bucket %s: lifecycle rules exports/ deleted after 7 days, unfinished uploads after 1 day%s" % (bucket, " (its own %d rule(s) kept)" % len(theirs) if theirs else ""))
+        s["todo"].append("Bucket %s: lifecycle rules exports/ deleted after 30 days at the latest, unfinished uploads after 1 day%s" % (bucket, " (its own %d rule(s) kept)" % len(theirs) if theirs else ""))
     if not s["todo"]:
         s["fine"].append("backup storage in bucket %s" % bucket)
     pab = (aws(["s3api", "get-public-access-block", "--bucket", bucket], allow="NoSuchPublicAccessBlockConfiguration") or {}).get("PublicAccessBlockConfiguration", {})

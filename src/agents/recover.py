@@ -26,7 +26,7 @@ import tempfile
 import time
 import zlib
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 MARK = "OPSXRC1 "
 BUDGET = 22000  # characters; SSM keeps 24,000 of stdout
 PAGE_BYTES = 11000  # compressed inventory bytes per "inventory" answer
@@ -688,11 +688,60 @@ def pgpass_files(data_dir, home, owner):
     return [x for i, x in enumerate(c) if os.path.isfile(x) and x not in c[:i]]
 
 
+LIB_MISSING = re.compile(r"^\s*(\S+) => not found", re.M)
+LIB_ERROR = re.compile(r"error while loading shared libraries: ([^:\s]+)")
+
+
+def find_file_dir(root, name, depth=6):
+    """The folder inside an installation that holds a file (a library), skipping its data."""
+    base = root.rstrip("/").count("/")
+    for here, dirs, files in os.walk(root):
+        if name in files:
+            return here
+        dirs[:] = [x for x in dirs if here.count("/") - base < depth and not (here == root and x in ("var", "etc"))]
+    return None
+
+
+def lib_env(program, root):
+    """An application's own program may load libraries that only its own launcher puts on the path (Splunk's psql loads
+    libpq from $SPLUNK_HOME/lib, which `splunk cmd` adds). ldd names what it can't find; those are looked up inside the
+    installation. Returns ({"LD_LIBRARY_PATH": ...} or {}, [libraries still missing])."""
+    rc, txt = run(["ldd", program], 10)
+    if rc is None:  # no ldd: the installation's usual library folders
+        dirs = [d for d in (os.path.join(root, "lib"), os.path.join(root, "lib64"), os.path.join(os.path.dirname(os.path.dirname(program)), "lib")) if os.path.isdir(d)]
+        return ({"LD_LIBRARY_PATH": ":".join(dict.fromkeys(dirs))} if dirs else {}), []
+    missing = LIB_MISSING.findall(txt or "")
+    dirs, still = [], []
+    for name in missing:
+        d = find_file_dir(root, name)
+        if d:
+            dirs.append(d)
+        else:
+            still.append(name)
+    return ({"LD_LIBRARY_PATH": ":".join(dict.fromkeys(dirs))} if dirs else {}), still
+
+
+def pg_running(b):
+    """Is the PostgreSQL of this data folder running now (its postmaster.pid names a live process)?"""
+    pid = (read_text(os.path.join(b.get("dataDir") or "/nonexistent", "postmaster.pid"), 200) or "").splitlines()
+    try:
+        os.kill(int(pid[0]), 0)
+        return True
+    except (IndexError, ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+
+
 def pg_login(b, home):
     """How to log in to an application's own PostgreSQL as its owner: its socket or 127.0.0.1, users named in its own
     .pgpass (the password stays in that file: libpq reads it through PGPASSFILE, the agent never does), then the usual
-    roles. Returns {ok, user, conn, env, why}."""
+    roles. Its programs get the libraries they need from inside the installation. Returns {ok, user, conn, env, why,
+    kind}: kind "library" (its programs can't start) or "login" (no login accepted)."""
     psql = os.path.join(b["binDir"], "psql")
+    libs, missing = lib_env(psql, home or os.path.dirname(b["binDir"]))
+    if missing:
+        return {"ok": False, "kind": "library", "why": "its programs can't load %s, which isn't inside %s either" % (", ".join(missing), home or b["binDir"])}
     files = pgpass_files(b.get("dataDir") or "", home, b.get("owner"))
     users = []
     for f in files:
@@ -704,17 +753,22 @@ def pg_login(b, home):
     hosts = [b["socketDir"], "127.0.0.1", "localhost"]
     why = ""
     for f in files or [None]:
-        env = {"PGCONNECT_TIMEOUT": "5"}
+        env = dict({"PGCONNECT_TIMEOUT": "5"}, **libs)
         if f:
             env["PGPASSFILE"] = f
         for u in users:
             for h in hosts:
                 conn = ["-h", h, "-p", str(b["port"])]
-                rc, txt = run([psql, "-X", "-At", "-w"] + conn + ["-U", u, "-d", "postgres", "-c", "select 1"], 20, as_user=b.get("owner"), env_extra=env)
+                rc, txt = run([psql, "-X", "-At", "-w"] + conn + ["-U", u, "-d", "postgres", "-c",
+                               "select datname || ' ' || pg_database_size(datname) from pg_database where not datistemplate order by 1"], 20, as_user=b.get("owner"), env_extra=env)
                 if rc == 0:
-                    return {"ok": True, "user": u, "conn": conn, "env": env, "via": f}
+                    dbs = [{"name": l.rsplit(" ", 1)[0], "sizeBytes": int(l.rsplit(" ", 1)[1])} for l in (txt or "").splitlines() if l.rsplit(" ", 1)[-1].isdigit()]
+                    return {"ok": True, "user": u, "conn": conn, "env": env, "via": f, "databases": dbs}
+                m = LIB_ERROR.search(txt or "")
+                if m:
+                    return {"ok": False, "kind": "library", "why": "its programs can't load %s (%s)" % (m.group(1), ((txt or "").strip().splitlines() or [""])[-1][-160:])}
                 why = (txt or "").strip().splitlines()[-1][-200:] if (txt or "").strip() else why
-    return {"ok": False, "why": why or "no password file and no local login", "tried": users[:6]}
+    return {"ok": False, "kind": "login", "why": why or "no password file and no local login", "tried": users[:6]}
 
 
 def find_tool_dir(home, tool, depth=5, also=()):
@@ -1725,7 +1779,8 @@ class S3Store:
     def start(self, filename):
         """A Restic process reading one file from stdin; its JSON output goes to a file (a full pipe would stall it)."""
         out_f, err_f = tempfile.TemporaryFile(), tempfile.TemporaryFile()
-        argv = [self.exe, "backup", "--stdin", "--stdin-filename", filename, "--json", "--host", self.plan.get("host") or socket.gethostname()]
+        # --retry-lock: OpsX's upkeep (forget, prune) holds the repository briefly; wait for it rather than fail.
+        argv = [self.exe, "backup", "--retry-lock", "3m", "--stdin", "--stdin-filename", filename, "--json", "--host", self.plan.get("host") or socket.gethostname()]
         for t in self.tags:
             argv += ["--tag", t]
         p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, env=self.env, cwd="/")
@@ -1992,7 +2047,7 @@ class Runner:
         if not paths:
             return None
         st = self.store
-        argv = [st.exe, "backup", "--json", "--host", st.plan.get("host") or socket.gethostname()]
+        argv = [st.exe, "backup", "--retry-lock", "3m", "--json", "--host", st.plan.get("host") or socket.gethostname()]
         for t in st.tags + ["opsx-part=%s.%s" % (comp, sname)]:
             argv += ["--tag", t]
         for e in excludes:
@@ -2077,7 +2132,6 @@ def capture(r, comp, phase):
     elif ad == "linux":
         paths = [p for p in (comp.get("paths") or LINUX_PATHS) if os.path.lexists(p)]
         entry["paths"] = paths
-        entry["paths"] = paths
         add(r.files(name, "settings", paths, ex))
         users, groups = users_groups(set(comp.get("users") or []))
         for u in users:
@@ -2146,16 +2200,21 @@ def capture(r, comp, phase):
             # doesn't stop the backup; the part is reported missing (with the reason) and the backup isn't complete.
             entry["embedded"] = []
             for b in comp.get("bundled") or []:
-                if b.get("name") != "PostgreSQL" or not b.get("running"):
+                if b.get("name") != "PostgreSQL":
                     continue
                 res = {"name": "PostgreSQL", "dataDir": b.get("dataDir"), "ok": False}
-                if not b.get("binDir") or not b.get("socketDir") or not b.get("port"):
-                    res["why"] = "its pg_dumpall, socket or port wasn't found at discovery"
+                if not pg_running(b):
+                    # Stopped: its files, copied with the rest of the installation, are a consistent copy on their own.
+                    res.update(ok=True, stopped=True)
+                elif not b.get("binDir") or not b.get("socketDir") or not b.get("port"):
+                    res["why"] = "its pg_dumpall, socket or port wasn't found at discovery (run discovery again)"
                 else:
                     login = pg_login(b, comp.get("home"))
                     if not login.get("ok"):
-                        res["why"] = "no login was accepted (%s)" % login.get("why")
+                        res["why"] = login.get("why") if login.get("kind") == "library" else "no login was accepted (%s)" % login.get("why")
+                        res["kind"] = login.get("kind")
                     else:
+                        res["databases"] = login.get("databases") or []
                         role, conn, env = login["user"], login["conn"], login["env"]
                         try:
                             s = r.stream(name, "embedded-postgres", [popen([os.path.join(b["binDir"], "pg_dumpall")] + conn + ["-U", role], user=b.get("owner"), env_extra=env)], None,
@@ -2237,9 +2296,14 @@ def completeness(entry, comp):
                            "%d hot bucket(s) copied while Splunk wrote them (crash-consistent: Splunk repairs them at start; the last seconds may be missing)" % hot_total
                            if mode == "live" else "%d hot bucket(s) copied with Splunk stopped (pass 2)" % hot_total})
         for e in entry.get("embedded") or []:
+            dbs = e.get("databases") or []
+            action = ("Action: the library isn't anywhere in the installation (a damaged or partial install?); meanwhile back up in maintenance (two-pass)"
+                      if e.get("kind") == "library" else "Action: check its .pgpass next to its data folder, or back up in maintenance (two-pass)")
             checks.append({"name": "Splunk's PostgreSQL (%s)" % e.get("dataDir"), "ok": bool(e.get("ok")),
-                           "detail": "dumped with its own pg_dumpall as %s" % e.get("role") if e.get("ok") else
-                           "not dumped: %s. Its files are in the backup but were copied while it ran (not a safe copy on their own). Action: check its .pgpass next to its data folder, or back up in maintenance (two-pass)" % e.get("why")})
+                           "detail": "not running: its files are in the backup as they are (consistent while it is stopped)" if e.get("stopped") else
+                           "dumped with its own pg_dumpall as %s%s" % (e.get("role"), ": %d database(s), %s" % (len(dbs), ", ".join("%s (%d bytes)" % (d["name"], d["sizeBytes"]) for d in dbs[:8])) if dbs else "")
+                           if e.get("ok") else
+                           "not dumped: %s. Its files are in the backup but were copied while it ran (not a safe copy on their own). %s" % (e.get("why"), action)})
     if ad == "mysql":
         dumped = any(s.get("kind") == "mysqldump" for s in entry["streams"])
         checks.append({"name": "databases dumped (mysqldump)", "ok": dumped, "detail": "" if dumped else "no dump"})
