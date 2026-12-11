@@ -420,17 +420,22 @@ def open_port(host, i, port=8089, decided=None):
 
 # ---- Backup storage on S3 (ADR-0016 amendment 4) ------------------------------------------------------------------------
 # One bucket of this account holds every application's Restic repository. Stack OpsX-Backup-Storage (in the bucket's
-# Region) makes three roles OpsX's own role may use, that right on OpsX's role, and the bucket policy; two lifecycle rules
-# are added next to the bucket's own. OpsX then tests the roles, customer isolation and Restic by itself.
+# Region) makes three roles OpsX's own role may use, that right on OpsX's role, and the bucket policy; versioning is turned
+# on (a replaced or deleted backup object stays 30 days as an older version) and OpsX's lifecycle rules are added next to
+# the bucket's own. OpsX then tests the roles, customer isolation and Restic by itself.
 
 BACKUP_STACK = "OpsX-Backup-Storage"
 BACKUP_RULES = [
-    {"ID": "opsx-exports-expire", "Status": "Enabled", "Filter": {"Prefix": "exports/"}, "Expiration": {"Days": 30}},
+    # Export to S3 was removed: anything left under exports/ goes within a day.
+    {"ID": "opsx-exports-expire", "Status": "Enabled", "Filter": {"Prefix": "exports/"}, "Expiration": {"Days": 1}},
     {"ID": "opsx-abort-unfinished-uploads", "Status": "Enabled", "Filter": {"Prefix": ""}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}},
+    # Versioning: older versions (replaced or pruned objects) are kept 30 days, then removed; so are empty delete markers.
+    {"ID": "opsx-old-versions", "Status": "Enabled", "Filter": {"Prefix": ""}, "NoncurrentVersionExpiration": {"NoncurrentDays": 30}, "Expiration": {"ExpiredObjectDeleteMarker": True}},
 ]
 PROBE = "probe/connect-deletion-check.txt"
 STORAGE_ROLES = ("roles OpsXBackupWriter (a server's backups: its own folder, no deleting), OpsXBackupReader (retrieval: read only) and "
-                 "OpsXBackupMaintainer (OpsX's upkeep), OpsX's right to use them, a bucket policy (HTTPS only; only OpsXBackupMaintainer deletes backup data)")
+                 "OpsXBackupMaintainer (OpsX's upkeep), OpsX's right to use them, a bucket policy (HTTPS only; only OpsXBackupMaintainer deletes backup data; "
+                 "nobody deletes an older version; OpsX's roles can't change the bucket)")
 
 
 def rule_key(r):
@@ -438,7 +443,8 @@ def rule_key(r):
     top-level Prefix), so only these values are compared."""
     f = r.get("Filter") or {}
     return (str(r.get("ID")), r.get("Status"), f.get("Prefix", r.get("Prefix", "")) or "",
-            (r.get("Expiration") or {}).get("Days"), (r.get("AbortIncompleteMultipartUpload") or {}).get("DaysAfterInitiation"))
+            (r.get("Expiration") or {}).get("Days"), (r.get("AbortIncompleteMultipartUpload") or {}).get("DaysAfterInitiation"),
+            (r.get("NoncurrentVersionExpiration") or {}).get("NoncurrentDays"), bool((r.get("Expiration") or {}).get("ExpiredObjectDeleteMarker")))
 
 
 def backup_template_path():
@@ -500,7 +506,7 @@ def storage_plan(a, principal, change):
     if not pick_:
         return None
     bucket, region = pick_
-    s = {"bucket": bucket, "region": region, "todo": [], "fine": [], "blocked": None, "stack": True, "rules": None}
+    s = {"bucket": bucket, "region": region, "todo": [], "fine": [], "blocked": None, "stack": True, "rules": None, "versioning": False}
     pol = (aws(["s3api", "get-bucket-policy", "--bucket", bucket], allow="NoSuchBucketPolicy") or {}).get("Policy") or ""
     if pol and "OpsXBackup" not in pol:
         s["blocked"] = "bucket %s has a bucket policy OpsX didn't make, and OpsX never replaces one. Merge OpsX's statements by hand (--review shows them) or choose another bucket with --change" % bucket
@@ -520,8 +526,11 @@ def storage_plan(a, principal, change):
                           and params == {"Bucket": bucket, "Principal": principal, "PrincipalRoleName": principal.split("/")[-1]})
     if s["stack"]:
         s["todo"].append("Backup storage in bucket %s (%s), stack %s %s: %s" % (bucket, region, BACKUP_STACK, "(update)" if st else "(new)", STORAGE_ROLES))
+    s["versioning"] = (aws(["s3api", "get-bucket-versioning", "--bucket", bucket]) or {}).get("Status") != "Enabled"
+    if s["versioning"]:
+        s["todo"].append("Bucket %s: versioning on (a replaced or deleted backup object can be brought back for 30 days)" % bucket)
     if s["rules"] is not None:
-        s["todo"].append("Bucket %s: lifecycle rules exports/ deleted after 30 days at the latest, unfinished uploads after 1 day%s" % (bucket, " (its own %d rule(s) kept)" % len(theirs) if theirs else ""))
+        s["todo"].append("Bucket %s: lifecycle rules: older versions removed after 30 days, leftovers under exports/ after 1 day, unfinished uploads after 1 day%s" % (bucket, " (its own %d rule(s) kept)" % len(theirs) if theirs else ""))
     if not s["todo"]:
         s["fine"].append("backup storage in bucket %s" % bucket)
     pab = (aws(["s3api", "get-public-access-block", "--bucket", bucket], allow="NoSuchPublicAccessBlockConfiguration") or {}).get("PublicAccessBlockConfiguration", {})
@@ -557,6 +566,8 @@ def apply_storage(a, s, principal):
     if s["stack"]:
         say("Backup storage: stack %s in %s…" % (BACKUP_STACK, r))
         cfn_deploy(BACKUP_STACK, r, backup_template_path(), ["Bucket=" + b, "Principal=" + principal, "PrincipalRoleName=" + principal.split("/")[-1]], "opsx:part=backup-storage")
+    if s["versioning"]:
+        aws(["s3api", "put-bucket-versioning", "--bucket", b, "--versioning-configuration", "Status=Enabled"])
     if s["rules"] is not None:
         aws(["s3api", "put-bucket-lifecycle-configuration", "--bucket", b, "--lifecycle-configuration", json.dumps({"Rules": s["rules"]})])
     ok, detail = deletion_check(b)

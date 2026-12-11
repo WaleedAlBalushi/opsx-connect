@@ -59,7 +59,6 @@ Resources:
                   StringLike:
                     s3:prefix:
                       - !Sub "repos/${!aws:PrincipalTag/customer}/${!aws:PrincipalTag/server}/*"
-                      - !Sub "exports/${!aws:PrincipalTag/customer}/${!aws:PrincipalTag/server}/*"
               - Sid: BucketRegion
                 Effect: Allow
                 Action: s3:GetBucketLocation
@@ -69,7 +68,6 @@ Resources:
                 Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
                 Resource:
                   - !Sub "arn:aws:s3:::${Bucket}/repos/${!aws:PrincipalTag/customer}/${!aws:PrincipalTag/server}/*"
-                  - !Sub "arn:aws:s3:::${Bucket}/exports/${!aws:PrincipalTag/customer}/${!aws:PrincipalTag/server}/*"
               - Sid: RemoveOwnLocks
                 Effect: Allow
                 Action: s3:DeleteObject
@@ -106,7 +104,6 @@ Resources:
                   StringLike:
                     s3:prefix:
                       - !Sub "repos/${!aws:PrincipalTag/customer}/${!aws:PrincipalTag/server}/*"
-                      - !Sub "exports/${!aws:PrincipalTag/customer}/${!aws:PrincipalTag/server}/*"
               - Sid: BucketRegion
                 Effect: Allow
                 Action: s3:GetBucketLocation
@@ -116,7 +113,6 @@ Resources:
                 Action: s3:GetObject
                 Resource:
                   - !Sub "arn:aws:s3:::${Bucket}/repos/${!aws:PrincipalTag/customer}/${!aws:PrincipalTag/server}/*"
-                  - !Sub "arn:aws:s3:::${Bucket}/exports/${!aws:PrincipalTag/customer}/${!aws:PrincipalTag/server}/*"
       Tags: [{ Key: opsx:part, Value: backup-storage }]
 
   # OpsX itself: creates repositories, writes escrowed passwords, prunes, checks, measures usage, tests the storage.
@@ -141,6 +137,7 @@ Resources:
                 Effect: Allow
                 Action:
                   - s3:ListBucket
+                  - s3:ListBucketVersions
                   - s3:GetBucketLocation
                   - s3:ListBucketMultipartUploads
                   # read-only, for OpsX's storage test: policy, versioning, encryption, public access
@@ -154,7 +151,6 @@ Resources:
                 Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload]
                 Resource:
                   - !Sub "arn:aws:s3:::${Bucket}/repos/*"
-                  - !Sub "arn:aws:s3:::${Bucket}/exports/*"
                   - !Sub "arn:aws:s3:::${Bucket}/escrow/*"
                   - !Sub "arn:aws:s3:::${Bucket}/probe/*"
                   - !Sub "arn:aws:s3:::${Bucket}/README.txt"
@@ -182,6 +178,24 @@ Resources:
             NotResource: !Sub "arn:aws:s3:::${Bucket}/repos/*/locks/*"
             Condition:
               ArnNotEquals: { aws:PrincipalArn: !GetAtt MaintainerRole.Arn }
+          # With versioning on, a deleted or overwritten object is kept as an older version: nobody removes those by a
+          # request, OpsX's upkeep included; only the bucket's lifecycle rule does, after 30 days.
+          - Sid: OpsXBackupNoPermanentDelete
+            Effect: Deny
+            Principal: "*"
+            Action: s3:DeleteObjectVersion
+            Resource: !Sub "arn:aws:s3:::${Bucket}/*"
+            Condition:
+              ArnEquals: { aws:PrincipalArn: !GetAtt MaintainerRole.Arn }
+          # OpsX's roles never change the bucket itself (versioning, lifecycle, policy, encryption, public access).
+          - Sid: OpsXBackupRolesCantChangeBucket
+            Effect: Deny
+            Principal: "*"
+            Action: [s3:PutBucketVersioning, s3:PutLifecycleConfiguration, s3:PutBucketPolicy, s3:DeleteBucketPolicy, s3:DeleteBucket,
+                     s3:PutEncryptionConfiguration, s3:PutBucketPublicAccessBlock, s3:PutBucketObjectLockConfiguration]
+            Resource: !Sub "arn:aws:s3:::${Bucket}"
+            Condition:
+              ArnEquals: { aws:PrincipalArn: [!GetAtt WriterRole.Arn, !GetAtt ReaderRole.Arn, !GetAtt MaintainerRole.Arn] }
 Outputs:
   WriterRole: { Value: !GetAtt WriterRole.Arn }
   ReaderRole: { Value: !GetAtt ReaderRole.Arn }
